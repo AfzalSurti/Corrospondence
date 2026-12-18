@@ -1,0 +1,14 @@
+# Secrets: API keys and database passwords stay on the machine, never in Git
+.env
+*.env
+!.env.example
+
+# Uploaded agreements and other stored files
+storage/
+
+# Installed packages and build output
+node_modules/
+frontend/dist/
+__pycache__/
+.venv/
+*.pyc
