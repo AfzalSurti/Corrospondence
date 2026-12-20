@@ -4,7 +4,7 @@ The site runs on the shared Ubuntu 24.04 VPS (`200.234.33.215`) next to the othe
 
 | Item | Value |
 |---|---|
-| Address | https://correspondence.200-234-33-215.sslip.io |
+| Address | https://corrospondense.geoapp.in (backup name: https://correspondence.200-234-33-215.sslip.io) |
 | Code | `/var/www/correspondence` (a clone of the GitHub repository) |
 | Stored files | `/var/www/correspondence/storage` |
 | Settings | `backend/.env`, `ai-worker/.env` (owner-only, never in Git) |

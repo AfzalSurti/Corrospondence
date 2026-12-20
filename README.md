@@ -4,7 +4,7 @@ A website for Authority's Engineers: create projects, upload the agreements, fin
 clause in force (Part I + Part II + corrigenda), and get checked draft reply letters in Word,
 with a letter register.
 
-Live: https://correspondence.200-234-33-215.sslip.io
+Live: https://corrospondense.geoapp.in (also https://correspondence.200-234-33-215.sslip.io)
 
 - Design: [docs/BACKBONE.md](docs/BACKBONE.md)
 - Phase 1 (login, projects, uploads, job queue): [docs/PHASE1.md](docs/PHASE1.md)
