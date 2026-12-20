@@ -1,10 +1,15 @@
 # AE Correspondence
 
-A website for Authority's Engineers: create projects, upload the agreements, and
-(in later phases) get draft letters based on the agreements.
+A website for Authority's Engineers: create projects, upload the agreements, find the
+clause in force (Part I + Part II + corrigenda), and get checked draft reply letters in Word,
+with a letter register.
+
+Live: https://correspondence.200-234-33-215.sslip.io
 
 - Design: [docs/BACKBONE.md](docs/BACKBONE.md)
-- What phase 1 contains and how it works: [docs/PHASE1.md](docs/PHASE1.md)
+- Phase 1 (login, projects, uploads, job queue): [docs/PHASE1.md](docs/PHASE1.md)
+- Phases 2–4 (OCR, clauses, changes, AI drafting, Word, register): [docs/PHASE2-4.md](docs/PHASE2-4.md)
+- Phase 5 (server, HTTPS, backups, updating): [docs/DEPLOY.md](docs/DEPLOY.md)
 
 ## Folders
 
@@ -14,6 +19,7 @@ A website for Authority's Engineers: create projects, upload the agreements, and
 | `backend/` | Node.js API (Express) |
 | `ai-worker/` | Python worker that does the reading jobs |
 | `database/migrations/` | Database tables, as SQL files |
+| `deploy/` | Server files: services, nginx, backup and update scripts |
 | `storage/` | Uploaded PDFs (created automatically, never in Git) |
 
 ## Run it on a Windows PC
@@ -31,6 +37,12 @@ winget install Python.Python.3.13
 ```powershell
 winget install PostgreSQL.PostgreSQL.17
 ```
+
+```powershell
+winget install UB-Mannheim.TesseractOCR
+```
+
+Tesseract reads scanned pages. Without it, only pages with real text are read.
 
 The PostgreSQL installer asks for a password for the `postgres` user. Keep it safe.
 Close and reopen the terminal afterwards so the new commands are found.
@@ -94,7 +106,8 @@ python -m venv .venv
 copy .env.example .env
 ```
 
-Put the same `DATABASE_URL` in `ai-worker\.env`.
+Put the same `DATABASE_URL` in `ai-worker\.env`, and your OpenRouter key in
+`OPENROUTER_API_KEY` for AI drafts.
 
 ### 5. Set up the website (once)
 
@@ -131,3 +144,7 @@ cd backend; npm test
 ```
 
 The tests start their own temporary PostgreSQL. They never touch your real database or files.
+
+```powershell
+cd ai-worker; python -m unittest discover tests
+```

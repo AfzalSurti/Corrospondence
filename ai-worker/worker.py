@@ -53,9 +53,9 @@ def load_env_file(path: Path) -> None:
 
 
 def open_pdf(path: Path):
-    import fitz  # PyMuPDF; imported here so the tests don't need it
+    import pymupdf  # imported here so the tests don't need it
 
-    return fitz.open(path)
+    return pymupdf.open(path)
 
 
 class Worker:

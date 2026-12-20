@@ -249,7 +249,10 @@ const CHANGE_SELECT = `
   FROM clause_changes cc
   JOIN agreements a ON a.id = cc.agreement_id
   JOIN clauses n ON n.id = cc.new_clause_id
-  LEFT JOIN clauses o ON o.id = cc.old_clause_id
+  -- The linked Part I clause, or else the Part I clause with the target number.
+  LEFT JOIN clauses o ON o.id = coalesce(cc.old_clause_id,
+    (SELECT x.id FROM clauses x WHERE x.agreement_id = cc.agreement_id AND x.source = 'part_1'
+       AND x.clause_no = cc.target_clause_no ORDER BY x.document_id, x.seq LIMIT 1))
   LEFT JOIN users u ON u.id = cc.confirmed_by`;
 
 clausesRouter.get('/clause-changes', async (req, res) => {

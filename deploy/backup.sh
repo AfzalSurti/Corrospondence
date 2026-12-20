@@ -16,7 +16,9 @@ TODAY=$(date +%F)
 
 mkdir -p "$DEST/files"
 DB_URL="$(grep -E '^DATABASE_URL=' "$APP/backend/.env" | cut -d= -f2-)"
-pg_dump "$DB_URL" -Fc -f "$DEST/db-$TODAY.dump"
+# The newest pg_dump installed: it must be at least the database server's version (17).
+PG_DUMP="$(ls -1 /usr/lib/postgresql/*/bin/pg_dump 2>/dev/null | sort -V | tail -1)"
+"${PG_DUMP:-pg_dump}" "$DB_URL" -Fc -f "$DEST/db-$TODAY.dump"
 find "$DEST" -maxdepth 1 -name 'db-*.dump' -mtime +"$KEEP_DAYS" -delete
 
 if [ -d "$SRC/files" ]; then

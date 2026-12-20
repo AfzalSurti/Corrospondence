@@ -100,7 +100,7 @@ describe('which clause applies (BACKBONE section 5 test case)', () => {
       assert.equal(res.status, 200);
       assert.equal(res.body.status, 'confirmed');
       assert.equal(res.body.confirmed_by_name, 'Alice');
-      assert.equal(res.body.old_clause_id, null); // not linked by the test data; target number is what counts
+      assert.equal(res.body.old_clause_id, id === ids.ch_14_1 ? ids.p1_14_1 : ids.p1_60_1); // found by clause number
     }
     const bulk = await alice.post(`/api/projects/${projectId}/clause-changes/bulk`).set(H).send({ ids: [ids.ch_60_2], status: 'confirmed' });
     assert.equal(bulk.body.updated, 1);

@@ -39,6 +39,7 @@ class DraftCheckTests(unittest.TestCase):
         good = [r for r in rows if r["quoted_text"] and r["quote_matches"]]
         bad = [r for r in rows if r["quoted_text"] and not r["quote_matches"]]
         self.assertEqual(len(good), 1)
+        self.assertEqual(len(rows), 2)  # one row per clause used, not a second bare row
         self.assertEqual(bad[0]["clause_no"], "60.2")
         joined = " ".join(warnings)
         self.assertIn("C9", joined)

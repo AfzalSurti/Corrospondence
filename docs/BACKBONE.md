@@ -1,6 +1,7 @@
 # Backbone design
 
-Status: build order steps 1–3 are built (phase 1, see `docs/PHASE1.md`). Steps 4–7 are not started.
+Status: all build order steps are built and running on the VPS. Phase 1 (steps 1–3): `docs/PHASE1.md`.
+Phases 2–4 (steps 4–7): `docs/PHASE2-4.md`. Phase 5, launch: `docs/DEPLOY.md`.
 
 ## 1. Parts and their limits
 

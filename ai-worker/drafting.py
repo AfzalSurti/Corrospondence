@@ -155,7 +155,7 @@ def check_paragraphs(paragraphs: list[dict], clauses_by_ref: dict[str, dict]) ->
 
     for ref in used_refs:
         clause = clauses_by_ref[ref]
-        if not any(r["clause_id"] == clause["clause_id"] and r["quoted_text"] is None for r in rows):
+        if not any(r["clause_id"] == clause["clause_id"] for r in rows):
             rows.append({"clause_id": clause["clause_id"], "clause_no": clause["clause_no"],
                          "quoted_text": None, "quote_matches": None, "problem": None})
         if clause.get("pending"):
