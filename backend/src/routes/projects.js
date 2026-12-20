@@ -47,6 +47,7 @@ const PROJECT_FIELDS = {
   construction_months: wholeNumber,
   defect_liability_months: wholeNumber,
   retention_percent: decimal,
+  letter_no_format: text(200),
 };
 
 const partySchema = z.object({
@@ -155,18 +156,15 @@ projectsRouter.patch('/:projectId', loadProject, async (req, res) => {
 // Deleting removes the project, its records and its stored files. Admin only.
 projectsRouter.delete('/:projectId', loadProject, async (req, res) => {
   if (req.user.role !== 'admin') throw forbidden('Only an admin can delete a project');
-  const { rows: files } = await query(
-    `SELECT d.storage_path FROM documents d JOIN agreements a ON a.id = d.agreement_id WHERE a.project_id = $1`,
-    [req.projectId],
-  );
   const { rows } = await query('DELETE FROM projects WHERE id = $1 RETURNING name, code', [req.projectId]);
   await logActivity({ userId: req.user.id, action: 'project_deleted', details: { project_id: req.projectId, ...rows[0] } });
-  await Promise.all(files.map((f) => fs.rm(path.join(config.storageDir, f.storage_path), { force: true })));
+  // Agreements and letter attachments are all kept under storage/files/<project id>/.
+  await fs.rm(path.join(config.storageDir, 'files', String(req.projectId)), { recursive: true, force: true });
   res.json({ ok: true });
 });
 
 export async function getProject(projectId, user) {
-  const [project, parties, dates, agreements, members] = await Promise.all([
+  const [project, parties, dates, agreements, members, counts] = await Promise.all([
     query('SELECT * FROM projects WHERE id = $1', [projectId]),
     query('SELECT type, name, addresses, email, contact_person, designation FROM parties WHERE project_id = $1', [projectId]),
     query(
@@ -178,7 +176,10 @@ export async function getProject(projectId, user) {
       `SELECT a.type, a.title,
               coalesce(json_agg(json_build_object(
                 'id', d.id, 'file_name', d.file_name, 'volume_no', d.volume_no, 'size_bytes', d.size_bytes,
-                'page_count', d.page_count, 'status', d.status, 'created_at', d.created_at)
+                'page_count', d.page_count, 'status', d.status, 'created_at', d.created_at, 'error', d.error,
+                'pages_read', (SELECT count(*) FROM pages pg WHERE pg.document_id = d.id),
+                'ocr_pages', (SELECT count(*) FROM pages pg WHERE pg.document_id = d.id AND pg.method = 'ocr'),
+                'clause_count', (SELECT count(*) FROM clauses c WHERE c.document_id = d.id))
                 ORDER BY d.volume_no NULLS LAST, d.id) FILTER (WHERE d.id IS NOT NULL), '[]') AS documents
        FROM agreements a LEFT JOIN documents d ON d.agreement_id = a.id
        WHERE a.project_id = $1 GROUP BY a.id ORDER BY a.type`,
@@ -187,6 +188,16 @@ export async function getProject(projectId, user) {
     query(
       `SELECT u.id, u.name FROM project_members m JOIN users u ON u.id = m.user_id
        WHERE m.project_id = $1 ORDER BY u.name`,
+      [projectId],
+    ),
+    query(
+      `SELECT
+         (SELECT count(*)::int FROM clause_changes cc JOIN agreements a ON a.id = cc.agreement_id
+           WHERE a.project_id = $1 AND cc.status = 'suggested') AS pending_changes,
+         (SELECT count(*)::int FROM clauses c JOIN agreements a ON a.id = c.agreement_id WHERE a.project_id = $1) AS clauses,
+         (SELECT count(*)::int FROM incoming WHERE project_id = $1) AS incoming,
+         (SELECT count(*)::int FROM letters WHERE project_id = $1 AND status <> 'issued') AS open_letters,
+         (SELECT count(*)::int FROM letters WHERE project_id = $1 AND status = 'issued') AS issued_letters`,
       [projectId],
     ),
   ]);
@@ -198,6 +209,7 @@ export async function getProject(projectId, user) {
     dates: dates.rows,
     agreements: agreements.rows,
     members: members.rows,
+    counts: counts.rows[0],
     can_delete: user.role === 'admin',
   };
 }

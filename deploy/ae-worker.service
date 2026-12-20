@@ -1,0 +1,25 @@
+# /etc/systemd/system/ae-worker.service
+# Reads agreements (OCR), finds clauses and writes AI drafts. Never faces the internet.
+[Unit]
+Description=AE Correspondence worker (Python: OCR, clauses, AI drafts)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=appuser
+Group=appuser
+WorkingDirectory=/var/www/correspondence/ai-worker
+ExecStart=/var/www/correspondence/ai-worker/.venv/bin/python worker.py
+Restart=always
+RestartSec=10
+# The worker stops after the current page on SIGTERM; give OCR time to finish it.
+TimeoutStopSec=300
+# Low priority: OCR must not slow the other sites on this server.
+Nice=10
+CPUQuota=150%
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

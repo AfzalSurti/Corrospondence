@@ -10,6 +10,8 @@ import { authRouter } from './routes/auth.js';
 import { adminRouter } from './routes/admin.js';
 import { projectsRouter } from './routes/projects.js';
 import { documentsRouter } from './routes/documents.js';
+import { clausesRouter } from './routes/clauses.js';
+import { lettersRouter } from './routes/letters.js';
 import { loadProject, requireAppHeader, requireLogin } from './middleware/auth.js';
 
 export function createApp() {
@@ -45,7 +47,10 @@ export function createApp() {
   api.use('/', authRouter);
   api.use('/admin', adminRouter);
   api.use('/projects', requireLogin, projectsRouter);
-  api.use('/projects/:projectId', requireLogin, loadProject, documentsRouter);
+  // Everything inside a project passes the permission check once.
+  const inProject = express.Router({ mergeParams: true });
+  inProject.use(documentsRouter, clausesRouter, lettersRouter);
+  api.use('/projects/:projectId', requireLogin, loadProject, inProject);
   app.use('/api', api);
 
   app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));

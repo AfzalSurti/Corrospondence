@@ -16,6 +16,21 @@ const ACTION_TEXT = {
   member_removed: 'Removed a person from project',
   document_uploaded: 'Uploaded',
   document_deleted: 'Deleted file',
+  document_reread: 'Started reading a file again',
+  clauses_refound: 'Found clauses again',
+  clause_added: 'Added a clause',
+  clause_corrected: 'Corrected a clause',
+  clause_deleted: 'Deleted a clause',
+  clause_change_updated: 'Decided a clause change',
+  clause_changes_bulk: 'Decided several clause changes',
+  clause_change_added: 'Added a clause change',
+  incoming_added: 'Entered an incoming letter',
+  incoming_deleted: 'Deleted an incoming letter',
+  letter_created: 'Started a letter',
+  letter_edited: 'Edited a letter',
+  letter_approved: 'Approved a letter',
+  letter_issued: 'Issued a letter',
+  letter_deleted: 'Deleted a draft letter',
 };
 
 export function AdminActivityPage() {

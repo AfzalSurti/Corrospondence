@@ -14,6 +14,7 @@ const PROJECT_FIELDS = [
   ['chainage_to', 'Chainage to', 'e.g. 187+990'],
   ['length_km', 'Length (km)', 'e.g. 105.59'],
   ['contract_type', 'Contract type', 'e.g. Item Rate'],
+  ['letter_no_format', 'Letter number pattern', 'e.g. GSAE/SS/{seq}  ({seq} becomes 001, 002…; {year} the year)'],
 ];
 
 const CONTRACT_FIELDS = [

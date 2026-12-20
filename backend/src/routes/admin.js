@@ -151,5 +151,17 @@ adminRouter.get('/ai-usage', async (req, res) => {
     SELECT model, count(*)::int AS calls, coalesce(sum(tokens_in), 0)::bigint AS tokens_in,
            coalesce(sum(tokens_out), 0)::bigint AS tokens_out, coalesce(sum(cost), 0) AS cost
     FROM ai_usage GROUP BY model ORDER BY model`);
-  res.json(rows);
+  const { rows: byProject } = await query(`
+    SELECT p.id AS project_id, coalesce(p.name, p.code, 'Project ' || p.id) AS project_name, count(*)::int AS calls,
+           coalesce(sum(u.tokens_in), 0)::bigint AS tokens_in, coalesce(sum(u.tokens_out), 0)::bigint AS tokens_out,
+           coalesce(sum(u.cost), 0) AS cost, max(u.created_at) AS last_used
+    FROM ai_usage u LEFT JOIN projects p ON p.id = u.project_id
+    GROUP BY p.id ORDER BY last_used DESC`);
+  const { rows: recent } = await query(`
+    SELECT u.id, u.model, u.tokens_in, u.tokens_out, u.cost, u.created_at, j.type AS job_type,
+           us.name AS user_name, coalesce(p.name, p.code) AS project_name
+    FROM ai_usage u LEFT JOIN jobs j ON j.id = u.job_id LEFT JOIN users us ON us.id = u.user_id
+    LEFT JOIN projects p ON p.id = u.project_id
+    ORDER BY u.created_at DESC LIMIT 100`);
+  res.json({ by_model: rows, by_project: byProject, recent });
 });

@@ -4,6 +4,8 @@ import { Link, useNavigate, useParams } from 'react-router';
 import { AGREEMENT_TYPES, api, formatBytes, formatDateTime, uploadPdf } from '../api.js';
 import { useAuth } from '../App.jsx';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
+import { ProjectNav } from '../components/ProjectNav.jsx';
+import { usePoll } from '../hooks.js';
 
 const STATUS_TEXT = {
   uploaded: 'Uploaded – waiting to be read',
@@ -17,12 +19,19 @@ export function ProjectPage() {
   const { user } = useAuth();
   const navigate = useNavigate();
   const [project, setProject] = useState(null);
+  const [jobs, setJobs] = useState([]);
   const [error, setError] = useState(null);
 
-  const reload = useCallback(() => api(`/projects/${projectId}`).then(setProject).catch(setError), [projectId]);
+  const reload = useCallback(() => {
+    api(`/projects/${projectId}`).then(setProject).catch(setError);
+    api(`/projects/${projectId}/jobs`).then(setJobs).catch(() => {});
+  }, [projectId]);
   useEffect(() => {
     reload();
   }, [reload]);
+  // While a file is being read, refresh every few seconds to show progress.
+  const busy = jobs.some((j) => ['waiting', 'running'].includes(j.status) && ['read_document', 'split_clauses'].includes(j.type));
+  usePoll(reload, busy, 4000);
 
   if (!project) return error ? <ErrorMessage error={error} /> : <p className="muted">Loading…</p>;
 
@@ -52,6 +61,7 @@ export function ProjectPage() {
 
   return (
     <>
+      <ProjectNav projectId={p.id} counts={p.counts} />
       <div className="page-head">
         <h1>{p.name || p.code || `Project ${p.id}`}</h1>
         <div className="actions">
@@ -77,6 +87,7 @@ export function ProjectPage() {
           type={type}
           title={title}
           documents={p.agreements.find((a) => a.type === type)?.documents ?? []}
+          jobs={jobs}
           onChange={reload}
         />
       ))}
@@ -93,7 +104,27 @@ export function ProjectPage() {
   );
 }
 
-function AgreementSection({ projectId, type, title, documents, onChange }) {
+// The latest reading job for a document, if any.
+function jobFor(jobs, documentId) {
+  return jobs.find((j) => ['read_document', 'split_clauses'].includes(j.type) && Number(j.payload?.document_id) === documentId);
+}
+
+function DocumentStatus({ doc, job }) {
+  if (job && ['waiting', 'running'].includes(job.status)) {
+    return (
+      <span className="progress">
+        <progress value={job.progress} max="100" /> {job.status === 'waiting' ? 'Waiting to be read' : job.message || 'Reading…'}
+      </span>
+    );
+  }
+  if (doc.status === 'failed') return <span className="text-danger" title={doc.error || ''}>Reading failed{doc.error ? `: ${doc.error.slice(0, 120)}` : ''}</span>;
+  if (doc.status === 'ready') {
+    return <span>Read: {doc.clause_count} clauses{doc.ocr_pages ? `, ${doc.ocr_pages} pages by OCR` : ''}</span>;
+  }
+  return STATUS_TEXT[doc.status] ?? doc.status;
+}
+
+function AgreementSection({ projectId, type, title, documents, jobs, onChange }) {
   const [file, setFile] = useState(null);
   const [volume, setVolume] = useState('');
   const [progress, setProgress] = useState(null);
@@ -115,6 +146,17 @@ function AgreementSection({ projectId, type, title, documents, onChange }) {
       setError(err);
     } finally {
       setProgress(null);
+    }
+  }
+
+  async function readAgain(doc, onlyClauses) {
+    const what = onlyClauses ? 'Find the clauses again from the stored page text' : 'Read every page again (OCR may take a long time)';
+    if (!window.confirm(`${what} for "${doc.file_name}"? Clauses you corrected by hand are kept.`)) return;
+    try {
+      await api(`/projects/${projectId}/documents/${doc.id}/read`, { method: 'POST', body: { only_clauses: onlyClauses } });
+      onChange();
+    } catch (err) {
+      setError(err);
     }
   }
 
@@ -142,10 +184,15 @@ function AgreementSection({ projectId, type, title, documents, onChange }) {
                 <td>{d.volume_no ?? '—'}</td>
                 <td><a href={`/api/projects/${projectId}/documents/${d.id}/file`} target="_blank" rel="noreferrer">{d.file_name}</a></td>
                 <td>{formatBytes(d.size_bytes)}</td>
-                <td>{d.page_count ?? '—'}</td>
-                <td>{STATUS_TEXT[d.status] ?? d.status}</td>
+                <td>{d.page_count ?? '—'}{d.page_count && d.pages_read < d.page_count && d.status !== 'ready' ? ` (${d.pages_read} read)` : ''}</td>
+                <td><DocumentStatus doc={d} job={jobFor(jobs, d.id)} /></td>
                 <td>{formatDateTime(d.created_at)}</td>
-                <td><button className="link danger" onClick={() => remove(d)}>Delete</button></td>
+                <td className="row-actions">
+                  {d.status === 'ready' && <Link to={`/projects/${projectId}/clauses?document_id=${d.id}`}>Clauses</Link>}
+                  {['ready', 'failed'].includes(d.status) && <button className="link" onClick={() => readAgain(d, true)}>Find clauses again</button>}
+                  {['ready', 'failed'].includes(d.status) && <button className="link" onClick={() => readAgain(d, false)}>Read again</button>}
+                  <button className="link danger" onClick={() => remove(d)}>Delete</button>
+                </td>
               </tr>
             ))}
           </tbody>

@@ -69,3 +69,42 @@ export function formatBytes(n) {
 export function formatDateTime(value) {
   return value ? new Date(value).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '';
 }
+
+// Sends a small PDF attached to an incoming letter (one request, up to 25 MB).
+export function uploadAttachment(projectId, incomingId, file) {
+  return fetch(`/api/projects/${projectId}/incoming/${incomingId}/attachments`, {
+    method: 'POST',
+    headers: { 'X-Requested-With': 'ae-app', 'Content-Type': 'application/pdf', 'X-File-Name': encodeURIComponent(file.name) },
+    body: file,
+    credentials: 'same-origin',
+  }).then(async (res) => {
+    const data = res.headers.get('content-type')?.includes('application/json') ? await res.json() : null;
+    if (!res.ok) throw new ApiError(res.status, data);
+    return data;
+  });
+}
+
+export const SOURCE_TEXT = {
+  part_1: 'Part I (General Conditions)',
+  part_2: 'Part II (Particular Conditions)',
+  corrigendum: 'Corrigendum',
+  agreement: 'Agreement',
+  loa: 'Letter of Acceptance',
+  schedule: 'Schedule / Appendix',
+  other: 'Other',
+};
+
+export const CHANGE_TEXT = { replace: 'Replaces', add_to: 'Adds to', delete: 'Deletes', new: 'New clause' };
+export const PARTY_TEXT = { authority: 'Authority', contractor: 'Contractor', other: 'Other' };
+export const LETTER_STATUS_TEXT = { draft: 'Draft', approved: 'Approved', issued: 'Issued' };
+
+export function formatDate(value) {
+  if (!value) return '';
+  const [y, m, d] = String(value).slice(0, 10).split('-');
+  return `${d}.${m}.${y}`;
+}
+
+// Link that opens a stored agreement PDF at a page (browsers' PDF viewers understand #page=).
+export function pdfPageLink(projectId, documentId, page) {
+  return `/api/projects/${projectId}/documents/${documentId}/file${page ? `#page=${page}` : ''}`;
+}

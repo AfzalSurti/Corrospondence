@@ -1,0 +1,20 @@
+# /etc/systemd/system/ae-api.service
+[Unit]
+Description=AE Correspondence API (Express, 127.0.0.1:4600)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=appuser
+Group=appuser
+WorkingDirectory=/var/www/correspondence/backend
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node --env-file=.env src/server.js
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
