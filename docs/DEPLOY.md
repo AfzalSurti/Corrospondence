@@ -28,6 +28,10 @@ It pulls, installs packages, applies new database migrations, builds the website
 this nginx site (the old file is kept as `/etc/nginx/ae-correspondence.old`) and restarts
 both services. A reading job in progress continues after the restart.
 
+The first run after Phase 7 also adds `MAIL_KEY` to `backend/.env`. It encrypts the Gmail app passwords:
+keep it. If it is lost or changed, every Gmail account must be connected again. At the end the script
+says whether the server can reach Gmail (ports 993 and 465).
+
 ## Using your own domain (e.g. correspondence.geoapp.in)
 
 1. In the DNS of geoapp.in (Hostinger), add an **A record**: `correspondence` → `200.234.33.215`.

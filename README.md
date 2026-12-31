@@ -11,6 +11,7 @@ Live: https://corrospondense.geoapp.in (also https://correspondence.200-234-33-2
 - Phases 2–4 (OCR, clauses, changes, AI drafting, Word, register): [docs/PHASE2-4.md](docs/PHASE2-4.md)
 - Phase 5 (server, HTTPS, backups, updating): [docs/DEPLOY.md](docs/DEPLOY.md)
 - Phase 6 (speed, deadlines, questions, earlier letters): [docs/PHASE6.md](docs/PHASE6.md)
+- Phase 7 (letters from Gmail, sending by email): [docs/PHASE7.md](docs/PHASE7.md)
 
 ## Folders
 

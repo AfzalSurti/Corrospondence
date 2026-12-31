@@ -1,24 +1,22 @@
 // Phases 3-4: incoming letters, AI drafts, editing, approval, issue, Word file, register.
 // Mounted under /projects/:projectId after the permission check.
 //
-// The system never sends a letter. "Issue" only gives the letter its number and date
-// and puts it in the register; the user sends the Word file themselves.
+// "Issue" gives the letter its number and date and puts it in the register. Nothing is sent by
+// itself: a person sends an issued letter with "Send by email" (routes/mail.js) or the Word file.
 import { Router } from 'express';
 import express from 'express';
-import crypto from 'node:crypto';
-import fsp from 'node:fs/promises';
-import path from 'node:path';
 import { z } from 'zod';
 import { query, transaction } from '../db.js';
-import { config } from '../config.js';
 import { HttpError, badRequest, notFound } from '../lib/errors.js';
 import { logActivity } from '../lib/activity.js';
+import {
+  KINDS, MAX_ATTACHMENT_BYTES, addAttachment, kindByContent, plainFileName, removeFiles, sendStoredFile, storeFile,
+} from '../lib/files.js';
 import { buildLetterDocx } from '../lib/word.js';
 import { parseId } from '../middleware/auth.js';
 
 export const lettersRouter = Router({ mergeParams: true });
 
-const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const PARTY = z.enum(['authority', 'contractor', 'other']);
 const AGREEMENT_TYPE = z.enum(['client_ae', 'client_contractor']);
 const nullIfEmpty = (v) => (typeof v === 'string' && v.trim() === '' ? null : v);
@@ -38,7 +36,7 @@ const incomingSchema = z.object({
   agreement_type: z.preprocess(nullIfEmpty, AGREEMENT_TYPE.nullable().optional()),
 });
 
-async function getIncoming(projectId, incomingId) {
+export async function getIncoming(projectId, incomingId) {
   const { rows } = await query('SELECT * FROM incoming WHERE id = $1 AND project_id = $2', [incomingId, projectId]);
   if (!rows[0]) throw notFound('Incoming letter not found');
   const { search_index: _, ...incoming } = rows[0]; // the search column is for the database only
@@ -102,36 +100,31 @@ lettersRouter.delete('/incoming/:incomingId', async (req, res) => {
   const incoming = await getIncoming(req.projectId, parseId(req.params.incomingId));
   const { rows: files } = await query('SELECT storage_path FROM attachments WHERE incoming_id = $1', [incoming.id]);
   await query('DELETE FROM incoming WHERE id = $1', [incoming.id]);
-  await Promise.all(files.map((f) => fsp.rm(path.join(config.storageDir, f.storage_path), { force: true })));
+  await removeFiles(files.map((f) => f.storage_path));
   await logActivity({ userId: req.user.id, projectId: req.projectId, action: 'incoming_deleted', details: { incoming_id: incoming.id } });
   res.json({ ok: true });
 });
 
-// Attachments are small PDFs (up to 25 MB), sent in one request with the file name in a header.
+// Attachments (PDF, picture, Word, Excel; up to 25 MB) come in one request with the file name in a header.
 lettersRouter.post(
   '/incoming/:incomingId/attachments',
-  express.raw({ type: 'application/pdf', limit: MAX_ATTACHMENT_BYTES }),
+  express.raw({ type: Object.values(KINDS), limit: MAX_ATTACHMENT_BYTES }),
   async (req, res) => {
     const incoming = await getIncoming(req.projectId, parseId(req.params.incomingId));
     if (!Buffer.isBuffer(req.body) || req.body.length === 0) throw badRequest('Empty file');
-    if (!req.body.subarray(0, 1024).includes('%PDF-')) throw badRequest('This file is not a PDF');
-    const rawName = decodeURIComponent(String(req.get('X-File-Name') || 'attachment.pdf'));
-    const fileName = path.basename(rawName.replace(/\\/g, '/')).replace(/[\u0000-\u001f]/g, '').slice(0, 255) || 'attachment.pdf';
-    const relPath = path.posix.join('files', String(req.projectId), 'attachments', `${crypto.randomUUID()}.pdf`);
-    const full = path.join(config.storageDir, relPath);
-    await fsp.mkdir(path.dirname(full), { recursive: true });
-    await fsp.writeFile(full, req.body);
-    const row = await transaction(async (client) => {
-      const { rows } = await client.query(
-        `INSERT INTO attachments (incoming_id, file_name, storage_path, size_bytes) VALUES ($1, $2, $3, $4)
-         RETURNING id, file_name, size_bytes, status, created_at`,
-        [incoming.id, fileName, relPath, req.body.length],
-      );
-      await client.query(`INSERT INTO jobs (type, project_id, payload) VALUES ('read_attachment', $1, $2)`,
-        [req.projectId, { attachment_id: rows[0].id }]);
-      return rows[0];
-    }).catch(async (error) => {
-      await fsp.rm(full, { force: true });
+    let fileName;
+    try {
+      fileName = plainFileName(decodeURIComponent(String(req.get('X-File-Name') || 'attachment.pdf')));
+    } catch {
+      throw badRequest('The file name could not be read');
+    }
+    const kind = kindByContent(fileName, req.body);
+    if (!kind) throw badRequest('Only PDF, JPG, PNG, Word (.docx) and Excel (.xlsx) files can be attached');
+    const relPath = await storeFile(req.projectId, 'attachments', kind, req.body);
+    const row = await transaction((client) => addAttachment(client, {
+      projectId: req.projectId, incomingId: incoming.id, fileName, relPath, kind, size: req.body.length,
+    })).catch(async (error) => {
+      await removeFiles([relPath]);
       throw error;
     });
     res.status(201).json(row);
@@ -149,21 +142,19 @@ async function getAttachment(projectId, attachmentId) {
 
 lettersRouter.get('/attachments/:attachmentId/file', async (req, res) => {
   const a = await getAttachment(req.projectId, parseId(req.params.attachmentId));
-  res.setHeader('Content-Type', 'application/pdf');
-  res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(a.file_name)}`);
-  res.sendFile(path.join(config.storageDir, a.storage_path));
+  sendStoredFile(res, { fileName: a.file_name, storagePath: a.storage_path, contentType: a.content_type });
 });
 
 lettersRouter.delete('/attachments/:attachmentId', async (req, res) => {
   const a = await getAttachment(req.projectId, parseId(req.params.attachmentId));
   await query('DELETE FROM attachments WHERE id = $1', [a.id]);
-  await fsp.rm(path.join(config.storageDir, a.storage_path), { force: true });
+  await removeFiles([a.storage_path]);
   res.json({ ok: true });
 });
 
 // ---------- Letters ----------
 
-async function getLetter(projectId, letterId) {
+export async function getLetter(projectId, letterId) {
   const { rows } = await query('SELECT * FROM letters WHERE id = $1 AND project_id = $2', [letterId, projectId]);
   if (!rows[0]) throw notFound('Letter not found');
   return rows[0];
@@ -236,7 +227,7 @@ lettersRouter.post('/letters', async (req, res) => {
   res.status(201).json(result);
 });
 
-async function letterDetails(projectId, letterId) {
+export async function letterDetails(projectId, letterId) {
   const letter = await getLetter(projectId, letterId);
   const [{ rows: versions }, { rows: references }, { rows: jobs }] = await Promise.all([
     query(
@@ -297,6 +288,7 @@ async function registerRows(projectId, { status, q } = {}) {
             jsonb_array_length(l.warnings) AS warning_count,
             i.id AS incoming_id, i.reference_no AS incoming_reference, i.letter_date AS incoming_date,
             u.name AS created_by_name, iu.name AS issued_by_name,
+            (SELECT max(e.finished_at) FROM letter_emails e WHERE e.letter_id = l.id AND e.status = 'sent') AS sent_at,
             (SELECT status FROM jobs j WHERE j.type = 'draft_letter' AND (j.payload->>'letter_id')::bigint = l.id
               ORDER BY j.id DESC LIMIT 1) AS draft_job_status
      FROM letters l LEFT JOIN incoming i ON i.id = l.incoming_id
@@ -317,9 +309,10 @@ lettersRouter.get('/letters/register.csv', async (req, res) => {
     if (/^[=+\-@]/.test(s)) s = `'${s}`; // stop Excel from running a formula
     return `"${s.replace(/"/g, '""')}"`;
   };
-  const header = ['Letter No.', 'Date', 'To', 'Subject', 'Status', 'In reply to (their ref.)', 'Their date', 'Prepared by', 'Issued by'];
+  const header = ['Letter No.', 'Date', 'To', 'Subject', 'Status', 'In reply to (their ref.)', 'Their date', 'Prepared by', 'Issued by', 'Emailed on'];
   const lines = rows.map((r) => [r.letter_no, r.letter_date, r.to_name || r.to_party, r.subject, r.status,
-    r.incoming_reference, r.incoming_date, r.created_by_name, r.issued_by_name].map(cell).join(','));
+    r.incoming_reference, r.incoming_date, r.created_by_name, r.issued_by_name,
+    r.sent_at?.toLocaleDateString('en-GB', { timeZone: 'Asia/Kolkata' })].map(cell).join(','));
   const name = `letter-register-${(project[0]?.code || project[0]?.name || req.projectId).toString().replace(/[^\w-]+/g, '_')}.csv`;
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="${name}"`);
@@ -441,7 +434,7 @@ lettersRouter.post('/letters/:letterId/reopen', async (req, res) => {
   res.json(await letterDetails(req.projectId, letter.id));
 });
 
-// Issue: the letter gets its number and date and goes into the register. It is never sent by the system.
+// Issue: the letter gets its number and date and goes into the register.
 lettersRouter.post('/letters/:letterId/issue', async (req, res) => {
   const letterId = parseId(req.params.letterId);
   const body = z.object({ letter_no: text(200), letter_date: date }).parse(req.body ?? {});
@@ -481,17 +474,23 @@ lettersRouter.delete('/letters/:letterId', async (req, res) => {
   res.json({ ok: true });
 });
 
-lettersRouter.get('/letters/:letterId/word', async (req, res) => {
-  const details = await letterDetails(req.projectId, parseId(req.params.letterId));
+// The Word file of a letter: { details, fileName, buffer }. Also used to attach it to an email.
+export async function letterWordFile(projectId, letterId) {
+  const details = await letterDetails(projectId, letterId);
   const [{ rows: project }, { rows: firm }] = await Promise.all([
-    query('SELECT name, name_of_work, code FROM projects WHERE id = $1', [req.projectId]),
-    query(`SELECT name, addresses, email FROM parties WHERE project_id = $1 AND type = 'ae_firm'`, [req.projectId]),
+    query('SELECT name, name_of_work, code FROM projects WHERE id = $1', [projectId]),
+    query(`SELECT name, addresses, email FROM parties WHERE project_id = $1 AND type = 'ae_firm'`, [projectId]),
   ]);
   const buffer = await buildLetterDocx({
     letter: details, body: details.body, references: details.references, project: project[0], aeFirm: firm[0],
   });
-  const base = (details.letter_no || `draft-${details.id}-v${details.version_no}`).replace(/[^\w.-]+/g, '_');
-  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
-  res.setHeader('Content-Disposition', `attachment; filename="${base}.docx"`);
+  return { details, buffer, fileName: `${letterFileBase(details)}.docx` };
+}
+export const letterFileBase = (l) => (l.letter_no || `draft-${l.id}-v${l.version_no}`).replace(/[^\w.-]+/g, '_');
+
+lettersRouter.get('/letters/:letterId/word', async (req, res) => {
+  const { buffer, fileName } = await letterWordFile(req.projectId, parseId(req.params.letterId));
+  res.setHeader('Content-Type', KINDS.docx);
+  res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
   res.send(buffer);
 });

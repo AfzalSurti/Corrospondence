@@ -24,6 +24,7 @@ import argparse
 import logging
 import os
 import signal
+import subprocess
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -37,6 +38,7 @@ import reading
 from ai import AiClient, AiError
 from clauses import CONDITION_SOURCES, split_clauses, suggest_change
 from drafting import Drafter
+from office import OfficeError, office_text
 from questions import answer_question
 
 log = logging.getLogger("worker")
@@ -477,9 +479,15 @@ class Worker:
         row = conn.execute("SELECT * FROM attachments WHERE id = %s", (attachment_id,)).fetchone()
         if row is None:
             return "Attachment was deleted"
-        pdf = open_pdf(self.safe_path(row["storage_path"]))
+        path = self.safe_path(row["storage_path"])
+        if path.suffix in (".docx", ".xlsx", ".png", ".jpg"):
+            text = self.read_office_or_picture(path)
+            conn.execute("UPDATE attachments SET text = %s, status = 'ready' WHERE id = %s", (text.replace("\x00", ""), attachment_id))
+            return f"{len(text)} characters read"
+        pdf = open_pdf(path)
         try:
-            raw = reading.page_texts(pdf, min(pdf.page_count, MAX_ATTACHMENT_PAGES))
+            page_count = pdf.page_count
+            raw = reading.page_texts(pdf, min(page_count, MAX_ATTACHMENT_PAGES))
             repeated = reading.find_repeated_lines(raw)
             texts = [reading.clean_page_text(text, repeated) for text in raw]
             to_ocr = [i for i, text in enumerate(texts) if reading.needs_ocr(text)] if reading.tesseract_available() else []
@@ -488,9 +496,25 @@ class Worker:
                 self.set_progress(conn, job["id"], 100 * finished / len(to_ocr), f"Reading page {finished} of {len(to_ocr)}")
         finally:
             close_pdf(pdf)
+        if page_count > MAX_ATTACHMENT_PAGES:
+            texts.append(f"[Only the first {MAX_ATTACHMENT_PAGES} of {page_count} pages were read]")
         conn.execute("UPDATE attachments SET text = %s, status = 'ready' WHERE id = %s",
                      ("\n\n".join(texts).strip(), attachment_id))
-        return f"{len(texts)} pages read"
+        return f"{len(raw)} pages read"
+
+    @staticmethod
+    def read_office_or_picture(path: Path) -> str:
+        if path.suffix in (".docx", ".xlsx"):
+            try:
+                return office_text(path)
+            except OfficeError as error:
+                raise ReadError(str(error)) from error
+        if not reading.tesseract_available():
+            raise ReadError("Pictures can only be read with Tesseract, which is not installed")
+        try:
+            return reading.ocr_image(path.read_bytes())[0]
+        except subprocess.SubprocessError as error:
+            raise ReadError("No text could be read from this picture") from error
 
     # ---------- draft_letter ----------
 

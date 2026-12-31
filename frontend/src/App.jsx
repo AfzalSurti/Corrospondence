@@ -17,6 +17,7 @@ import { AccountPage } from './pages/AccountPage.jsx';
 import { ClausesPage } from './pages/ClausesPage.jsx';
 import { ChangesPage } from './pages/ChangesPage.jsx';
 import { LettersPage } from './pages/LettersPage.jsx';
+import { InboxPage } from './pages/InboxPage.jsx';
 import { IncomingPage } from './pages/IncomingPage.jsx';
 import { LetterPage } from './pages/LetterPage.jsx';
 import { AdminAiUsagePage } from './pages/AdminAiUsagePage.jsx';
@@ -55,6 +56,7 @@ export function App() {
             <Route path="/projects/:projectId/deadlines" element={<DeadlinesPage />} />
             <Route path="/projects/:projectId/letters" element={<LettersPage />} />
             <Route path="/projects/:projectId/letters/:letterId" element={<LetterPage />} />
+            <Route path="/projects/:projectId/mail" element={<InboxPage />} />
             <Route path="/projects/:projectId/incoming/new" element={<IncomingPage key="new" />} />
             <Route path="/projects/:projectId/incoming/:incomingId" element={<IncomingPage />} />
             <Route path="/account" element={<AccountPage />} />

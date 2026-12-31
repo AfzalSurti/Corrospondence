@@ -1,0 +1,232 @@
+// Gmail: connecting, the mailbox, bringing emails in, and sending issued letters.
+// Uses the stand-in for Gmail in fake-gmail.js; nothing goes to the internet.
+import { after, before, test } from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import request from 'supertest';
+import { APP_PASSWORD, PDF, sampleMessages, startFakeGmail } from './fake-gmail.js';
+import { startTestServer } from './helpers.js';
+
+const EMAIL = 'ae.project@gmail.com';
+let s, gmail, asha, ravi, admin, projectId, otherId, mail;
+let smtpAnswer = null;
+
+async function login(email) {
+  const agent = request.agent(s.app);
+  await agent.post('/api/login').set('X-Requested-With', 'ae-app').send({ email, password: 'password-123' }).expect(200);
+  const call = (method) => (url) => agent[method](url).set('X-Requested-With', 'ae-app');
+  return { get: call('get'), post: call('post'), put: call('put'), patch: call('patch'), delete: call('delete') };
+}
+
+before(async () => {
+  gmail = await startFakeGmail({ email: EMAIL, messages: sampleMessages(), smtpFails: () => smtpAnswer });
+  Object.assign(process.env, gmail.env, { MAIL_KEY: 'ab'.repeat(32) });
+  s = await startTestServer();
+  await s.addUser('Asha', 'asha@test.in');
+  await s.addUser('Ravi', 'ravi@test.in');
+  await s.addUser('Boss', 'boss@test.in', 'admin');
+  [asha, ravi, admin] = await Promise.all(['asha@test.in', 'ravi@test.in', 'boss@test.in'].map(login));
+  const parties = { contractor: { name: 'Sample Infra', email: 'office@sample-infra.in' }, authority: { email: 'pd@piu-authority.in' }, ae_firm: { name: 'Our Firm' } };
+  projectId = (await asha.post('/api/projects').send({ name: 'P1', parties })).body.id;
+  otherId = (await asha.post('/api/projects').send({ name: 'P2' })).body.id;
+  mail = `/api/projects/${projectId}/mail`;
+});
+after(async () => {
+  const { closeConnections } = await import('../src/lib/mail.js');
+  closeConnections();
+  await gmail?.stop();
+  await s?.stop();
+});
+
+test('wrong passwords are refused and nothing is stored', async () => {
+  let r = await asha.put(mail).send({ email: EMAIL, app_password: 'my own password 1' }).expect(400);
+  assert.match(r.body.error, /16 letters/);
+  r = await asha.put(mail).send({ email: EMAIL, app_password: 'wrong'.repeat(3) + 'x' }).expect(424);
+  assert.match(r.body.error, /did not accept the app password/);
+  assert.equal((await s.db.query('SELECT 1 FROM mail_accounts')).rowCount, 0);
+  await asha.get(`${mail}/messages`).expect(400);
+});
+
+test('connecting stores the app password only encrypted and never sends it back', async () => {
+  const r = await asha.put(mail).send({ email: ' AE.Project@gmail.com ', app_password: 'abcd efgh ijkl mnop' }).expect(200);
+  assert.equal(r.body.account.email, EMAIL);
+  assert.equal(r.body.can_send, true);
+  const { rows } = await s.db.query('SELECT * FROM mail_accounts');
+  assert.ok(!JSON.stringify(rows).includes(APP_PASSWORD));
+  assert.ok(!JSON.stringify(r.body).includes(rows[0].password_enc));
+  const { decrypt } = await import('../src/lib/secrets.js');
+  assert.equal(decrypt(rows[0].password_enc, `mail_accounts:${EMAIL}`), APP_PASSWORD);
+  assert.throws(() => decrypt(rows[0].password_enc, 'mail_accounts:other@gmail.com'), /Connect the Gmail account again/);
+  const log = await s.db.query(`SELECT details FROM activity_log WHERE action = 'mail_connected'`);
+  assert.deepEqual(log.rows[0].details, { email: EMAIL });
+});
+
+test('only people of the project reach the mailbox; an account is offered only to who connected it', async () => {
+  for (const url of [mail, `${mail}/messages`, `${mail}/messages/15`]) await ravi.get(url).expect(404);
+  await ravi.post(`${mail}/messages/15/import`).send({ parts: [] }).expect(404);
+  const raviProject = (await ravi.post('/api/projects').send({ name: 'R' })).body.id;
+  const account = (await asha.get(mail)).body.account.id;
+  assert.deepEqual((await ravi.get(`/api/projects/${raviProject}/mail`)).body.choices, []);
+  await ravi.put(`/api/projects/${raviProject}/mail`).send({ account_id: account }).expect(404);
+  assert.equal((await admin.get(`/api/projects/${raviProject}/mail`)).body.choices.length, 1);
+});
+
+test('the list is newest first, shows files, and searches', async () => {
+  const r = (await asha.get(`${mail}/messages`).expect(200)).body;
+  assert.deepEqual(r.messages.map((m) => m.uid), [15, 12, 11]);
+  assert.equal(r.total, 3);
+  assert.equal(r.messages[0].from.name, 'Rakesh Vérma');
+  assert.match(r.messages[0].subject, /823 dated 26\.12\.2026 – Shifting/);
+  assert.deepEqual(r.messages[0].files, ['COS-02 compliance – final.pdf', 'drawings.zip', 'not-really.pdf']);
+  assert.deepEqual((await asha.get(`${mail}/messages?q=programme`)).body.messages.map((m) => m.uid), [12]);
+  assert.deepEqual((await asha.get(`${mail}/messages?box=all&offset=2`)).body.messages.map((m) => m.uid), [11]);
+  assert.ok(!gmail.log.commands.some((c) => /^SELECT/i.test(c)), 'the mailbox is opened read-only');
+});
+
+test('one connection is reused, and a dropped one is replaced', async () => {
+  const before = gmail.log.logins;
+  await asha.get(`${mail}/messages`).expect(200);
+  assert.equal(gmail.log.logins, before);
+  gmail.dropConnections();
+  await asha.get(`${mail}/messages`).expect(200);
+  assert.equal(gmail.log.logins, before + 1);
+});
+
+test('an email is shown as plain text', async () => {
+  const html = (await asha.get(`${mail}/messages/11`).expect(200)).body;
+  assert.equal(html.text, 'Hello & welcome\n\nA\tB\n\n5 < 6');
+  const r = (await asha.get(`${mail}/messages/15?uid_validity=7`).expect(200)).body;
+  assert.equal(r.text, 'Dear Sir,\nPlease find our compliance of the observations on COS-02.\nRegards');
+  assert.deepEqual(r.files.map((f) => [f.name, f.readable, f.inline]), [
+    ['COS-02 compliance – final.pdf', true, false], ['logo.png', true, true], ['drawings.zip', false, false], ['not-really.pdf', true, false]]);
+  assert.equal(r.from_party, 'contractor');
+  await asha.get(`${mail}/messages/15?uid_validity=8`).expect(409);
+  await asha.get(`${mail}/messages/99`).expect(404);
+});
+
+let incomingId;
+test('bringing an email in fills the form, stores the files and starts reading them', async () => {
+  const parts = (await asha.get(`${mail}/messages/15`)).body.files.filter((f) => !f.inline).map((f) => f.part);
+  const r = await asha.post(`${mail}/messages/15/import`).send({ parts }).expect(201);
+  incomingId = r.body.id;
+  assert.deepEqual(r.body.skipped, ['drawings.zip', 'not-really.pdf']);
+  const row = (await asha.get(`/api/projects/${projectId}/incoming/${incomingId}`)).body;
+  assert.equal(row.reference_no, 'SIPL/SS/823');
+  assert.equal(row.letter_date, '2026-12-26');
+  assert.equal(row.received_date, '2026-12-26');
+  assert.equal(row.from_party, 'contractor'); // same domain as the contractor's address
+  assert.equal(row.agreement_type, 'client_contractor');
+  assert.equal(row.sender_name, 'Rakesh Vérma');
+  assert.match(row.body, /compliance of the observations/);
+  assert.equal(row.attachments.length, 1);
+  const file = await asha.get(`/api/projects/${projectId}/attachments/${row.attachments[0].id}/file`).expect(200);
+  assert.deepEqual(file.body, PDF);
+  const jobs = await s.db.query(`SELECT payload FROM jobs WHERE type = 'read_attachment'`);
+  assert.equal(jobs.rows[0].payload.attachment_id, row.attachments[0].id);
+});
+
+test('the same email is never brought in twice, also not at the same moment', async () => {
+  const again = await asha.post(`${mail}/messages/15/import`).send({ parts: ['2'] }).expect(200);
+  assert.deepEqual([again.body.id, again.body.already], [incomingId, true]);
+  const both = await Promise.all([1, 2].map(() => asha.post(`${mail}/messages/12/import`).send({ parts: [] })));
+  assert.equal(both[0].body.id, both[1].body.id);
+  const files = await fs.readdir(path.join(s.storageDir, 'files', String(projectId), 'attachments'));
+  assert.equal(files.length, 1);
+  const list = (await asha.get(`${mail}/messages`)).body.messages;
+  assert.equal(list.find((m) => m.uid === 15).incoming_id, incomingId);
+  // 24 Dec 20:00 UTC is already 25 December in India; a plain email is itself the letter.
+  const row = (await asha.get(`/api/projects/${projectId}/incoming/${both[0].body.id}`)).body;
+  assert.deepEqual([row.received_date, row.letter_date, row.from_party, row.agreement_type], ['2026-12-25', '2026-12-25', 'authority', 'client_ae']);
+});
+
+let letterId;
+const sendBody = (more) => ({ request_id: crypto.randomUUID(), to: ['pm@sample-infra.in'], cc: [], subject: 'Re: x', body: 'Attached.', attach_word: true, ...more });
+test('only an issued letter can be sent', async () => {
+  letterId = (await asha.post(`/api/projects/${projectId}/letters`).send({ incoming_id: incomingId, draft_with_ai: false, subject: 'COS-02', body: 'Text.' })).body.id;
+  const url = `/api/projects/${projectId}/letters/${letterId}`;
+  await asha.post(`${url}/email`).send(sendBody()).expect(400);
+  await asha.post(`${url}/files`).set('Content-Type', 'application/pdf').send(PDF).expect(400);
+  await asha.post(`${url}/approve`).expect(200);
+  await asha.post(`${url}/issue`).send({ letter_no: 'AE/001', letter_date: '2026-12-30' }).expect(200);
+  const { suggested } = (await asha.get(`${url}/email`).expect(200)).body;
+  assert.deepEqual(suggested.to, ['pm@sample-infra.in']);
+  assert.deepEqual(suggested.cc_choices, ['pd@piu-authority.in']);
+  assert.match(suggested.subject, /^Re: Letter No\. SIPL\/SS\/823/);
+  assert.match(suggested.body, /Letter No\. AE\/001 dated 30\.12\.2026/);
+  assert.equal(gmail.log.sent.length, 0);
+});
+
+test('sending: signed PDF and Word file, as a reply in the same conversation, once', async () => {
+  const url = `/api/projects/${projectId}/letters/${letterId}`;
+  await asha.post(`${url}/files`).set('Content-Type', 'application/pdf').send(Buffer.from('no pdf')).expect(400);
+  const file = (await asha.post(`${url}/files`).set('Content-Type', 'application/pdf').set('X-File-Name', encodeURIComponent('../signed AE 001.pdf')).send(PDF).expect(201)).body;
+  assert.equal(file.file_name, 'signed AE 001.pdf');
+  const body = sendBody({ file_ids: [file.id], cc: ['pd@piu-authority.in', 'PM@sample-infra.in'], subject: 'Re: COS-02\r\nBcc: spy@evil.example' });
+  await ravi.post(`${url}/email`).send(body).expect(404);
+  const both = await Promise.all([asha.post(`${url}/email`).send(body), asha.post(`${url}/email`).send(body)]);
+  assert.deepEqual(both.map((r) => r.status).sort(), [200, 409]);
+  await asha.post(`${url}/email`).send(body).expect(409);
+  assert.equal(gmail.log.sent.length, 1);
+  const { to, raw } = gmail.log.sent[0];
+  assert.deepEqual(to, ['pm@sample-infra.in', 'pd@piu-authority.in']); // one address once, no hidden receiver
+  assert.match(raw, /^In-Reply-To: <823@contractor\.example>/m);
+  assert.match(raw, /^From: Our Firm <ae\.project@gmail\.com>/m);
+  assert.doesNotMatch(raw, /^Bcc:/m);
+  assert.match(raw, /signed AE 001\.pdf/);
+  assert.match(raw, /AE_001\.docx/);
+  const after = (await asha.get(`${url}/email`)).body;
+  assert.deepEqual([after.emails.length, after.emails[0].status, after.emails[0].sent_by_name], [1, 'sent', 'Asha']);
+  assert.ok((await asha.get(`/api/projects/${projectId}/letters`)).body.find((l) => l.id === letterId).sent_at);
+  assert.match((await asha.get(`/api/projects/${projectId}/letters/register.csv`)).text, /Emailed on/);
+});
+
+test('a refused email is shown as not sent; a broken connection as unknown', async () => {
+  const url = `/api/projects/${projectId}/letters/${letterId}/email`;
+  await asha.post(url).send(sendBody({ attach_word: false })).expect(400);
+  await asha.post(url).send(sendBody({ to: ['not an address'] })).expect(400);
+  smtpAnswer = 'Message blocked';
+  assert.match((await asha.post(url).send(sendBody()).expect(424)).body.error, /refused the email.*blocked/);
+  smtpAnswer = 'drop';
+  assert.match((await asha.post(url).send(sendBody()).expect(424)).body.error, /Sent folder/);
+  smtpAnswer = null;
+  assert.deepEqual((await asha.get(url)).body.emails.map((e) => e.status), ['unknown', 'failed', 'sent']);
+});
+
+test('one account for two projects; the password is deleted with its last project', async () => {
+  const other = `/api/projects/${otherId}/mail`;
+  const { choices } = (await asha.get(other)).body;
+  assert.deepEqual(choices.map((c) => [c.email, c.project_count]), [[EMAIL, 1]]);
+  await asha.put(other).send({ account_id: choices[0].id }).expect(200);
+  assert.equal((await asha.get(`${other}/messages`)).body.messages[0].incoming_id, null); // letters stay with their own project
+  const chosen = await asha.post(`${other}/messages/15/import`).send({ parts: [], from_party: 'authority' }).expect(201);
+  const row = (await asha.get(`/api/projects/${otherId}/incoming/${chosen.body.id}`)).body;
+  assert.deepEqual([row.from_party, row.agreement_type], ['authority', 'client_ae']);
+  await asha.delete(mail).expect(200);
+  assert.equal((await s.db.query('SELECT 1 FROM mail_accounts')).rowCount, 1);
+  await asha.get(`${mail}/messages`).expect(400);
+  await asha.delete(other).expect(200);
+  assert.equal((await s.db.query('SELECT 1 FROM mail_accounts')).rowCount, 0);
+});
+
+test('files typed in by hand: pictures and Word files are accepted, programs are not', async () => {
+  const url = `/api/projects/${projectId}/incoming/${incomingId}/attachments`;
+  const { PNG } = await import('./fake-gmail.js');
+  await asha.post(url).set('Content-Type', 'image/png').set('X-File-Name', 'site.png').send(PNG).expect(201);
+  await asha.post(url).set('Content-Type', 'application/pdf').set('X-File-Name', 'x.pdf').send(Buffer.from('MZ program')).expect(400);
+  await asha.post(url).set('Content-Type', 'application/pdf').set('X-File-Name', '%E0%A4%A').send(PDF).expect(400);
+});
+
+test('email text: facts from the subject, and hostile input stays fast', async () => {
+  const { htmlToText, partyOf, subjectFacts } = await import('../src/lib/mailtext.js');
+  assert.deepEqual(subjectFacts('Letter No. 823 dated 26.12.2026 - Compliance of observations'), { reference_no: '823', letter_date: '2026-12-26' });
+  assert.deepEqual(subjectFacts('Re: Letter No. AE/001 dated 30.12.2026'), {});
+  assert.deepEqual(subjectFacts('Reference drawings for bridge'), {});
+  assert.equal(subjectFacts('Ref: X/12 dated 31.02.2026').letter_date, null);
+  assert.equal(partyOf('someone@gmail.com', [{ type: 'contractor', email: 'office@gmail.com' }]), null);
+  const started = performance.now();
+  for (const piece of ['<style>', '<', '<!--', '<div>', '&', '<script', '</', ' \n']) htmlToText(piece.repeat(1_500_000 / piece.length));
+  subjectFacts('letter no '.repeat(100000));
+  assert.ok(performance.now() - started < 5000);
+});

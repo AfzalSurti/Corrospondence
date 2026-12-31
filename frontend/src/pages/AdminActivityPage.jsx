@@ -34,6 +34,12 @@ const ACTION_TEXT = {
   letter_edited: 'Edited a letter',
   letter_approved: 'Approved a letter',
   letter_issued: 'Issued a letter',
+  letter_sent: 'Sent a letter by email',
+  letter_not_sent: 'Tried to send a letter; it was not confirmed as sent',
+  letter_file_added: 'Added a signed copy',
+  mail_connected: 'Connected Gmail',
+  mail_disconnected: 'Disconnected Gmail',
+  mail_imported: 'Brought in a letter from Gmail',
   letter_deleted: 'Deleted a draft letter',
 };
 

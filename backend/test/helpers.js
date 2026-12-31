@@ -13,7 +13,7 @@ export async function startTestServer() {
     port,
     user: 'postgres',
     password: 'test-password',
-    persistent: false,
+    persistent: true, // deleted in stop(): Windows frees the files only a little later
     onLog: () => {},
   });
   await pg.initialise();
@@ -44,7 +44,7 @@ export async function startTestServer() {
   async function stop() {
     await db.pool.end();
     await pg.stop();
-    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); // Windows frees the files a little later
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 
   return { app: createApp(), db, addUser, stop, storageDir: process.env.FILE_STORAGE_DIR };

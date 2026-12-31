@@ -64,11 +64,20 @@ export function formatDateTime(value) {
   return value ? new Date(value).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '';
 }
 
-// Sends a small PDF attached to an incoming letter (one request, up to 25 MB).
-export function uploadAttachment(projectId, incomingId, file) {
-  return fetch(`/api/projects/${projectId}/incoming/${incomingId}/attachments`, {
+// Files that can be attached to a received letter; the server looks at the content again.
+export const ATTACHMENT_TYPES = {
+  pdf: 'application/pdf', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+};
+// Sends one file with a letter (one request, up to 25 MB).
+export const uploadAttachment = (projectId, incomingId, file) => uploadFile(`/projects/${projectId}/incoming/${incomingId}/attachments`, file,
+  ATTACHMENT_TYPES[file.name.split('.').pop().toLowerCase()] ?? 'application/pdf');
+export const uploadPdf = (path, file) => uploadFile(path, file, 'application/pdf');
+function uploadFile(path, file, type) {
+  return fetch(`/api${path}`, {
     method: 'POST',
-    headers: { 'X-Requested-With': 'ae-app', 'Content-Type': 'application/pdf', 'X-File-Name': encodeURIComponent(file.name) },
+    headers: { 'X-Requested-With': 'ae-app', 'Content-Type': type, 'X-File-Name': encodeURIComponent(file.name) },
     body: file,
     credentials: 'same-origin',
   }).then(async (res) => {

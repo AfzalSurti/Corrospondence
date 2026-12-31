@@ -30,7 +30,7 @@ from finding import AGREEMENT_LABEL, find_clauses, find_earlier_letters, inside_
 BLANK = "[____]"
 MAX_CLAUSE_CHARS = 3000
 MAX_INCOMING_CHARS = 12000
-MAX_ATTACHMENT_CHARS = 6000
+MAX_ATTACHMENT_CHARS = 40_000  # about 15 pages for all attachments together
 MAX_EARLIER_CHARS = 1500
 
 _CLAUSE_NO_IN_TEXT = re.compile(r"\b(?:sub[\s\-]*)?clauses?\s*(?:no\.?\s*)?(\d{1,3}(?:\.\d{1,3}){1,3})", re.I)
@@ -117,6 +117,26 @@ def format_date(value) -> str:
     if isinstance(value, str):
         value = date.fromisoformat(value[:10])
     return value.strftime("%d.%m.%Y")
+
+
+def attachments_block(rows: list[dict], limit: int = MAX_ATTACHMENT_CHARS) -> tuple[str, list[str]]:
+    """The attachments' text for the AI, and what the user must know about anything left out.
+    The space is shared: a long first attachment never pushes the others out."""
+    out, notes, left = [], [], limit
+    readable = []
+    for row in rows:
+        if (row["text"] or "").strip():
+            readable.append(row)
+        else:
+            notes.append(f"The attachment {row['file_name']} could not be read, so this draft does not consider it.")
+    for number, row in enumerate(sorted(readable, key=lambda r: len(r["text"]))):
+        share = left // (len(readable) - number)
+        text = row["text"][:share]
+        left -= len(text)
+        if len(text) < len(row["text"]):
+            notes.append(f"The attachment {row['file_name']} is long: this draft considers only its first part. Check the rest yourself.")
+        out.append((row["file_name"], text))
+    return "".join(f"\n--- Attachment: {name} ---\n{text}" for name, text in out), notes
 
 
 def check_paragraphs(paragraphs: list[dict], clauses_by_ref: dict[str, dict]) -> tuple[list[dict], list[dict], list[str]]:
@@ -240,14 +260,13 @@ class Drafter:
             "SELECT * FROM parties WHERE project_id = %s", (letter["project_id"],)).fetchall()}
         incoming = None
         attachments_text = ""
+        unread: list[str] = []
         if letter["incoming_id"]:
             incoming = conn.execute("SELECT * FROM incoming WHERE id = %s", (letter["incoming_id"],)).fetchone()
-            for a in conn.execute(
-                "SELECT file_name, text FROM attachments WHERE incoming_id = %s AND text IS NOT NULL ORDER BY id",
+            attachments_text, unread = attachments_block(conn.execute(
+                "SELECT file_name, text FROM attachments WHERE incoming_id = %s ORDER BY id",
                 (letter["incoming_id"],),
-            ).fetchall():
-                attachments_text += f"\n--- Attachment: {a['file_name']} ---\n{a['text']}"
-        attachments_text = attachments_text[:MAX_ATTACHMENT_CHARS]
+            ).fetchall())
 
         agreement_type = letter["agreement_type"] or "client_contractor"
         agreements = conn.execute(
@@ -307,6 +326,7 @@ class Drafter:
         # Step 4: check.
         self.progress(80, "Checking quotes and clause numbers")
         paragraphs, clause_rows, warnings = check_paragraphs(written.get("paragraphs") or [], clauses_by_ref)
+        warnings = unread + warnings
         if not paragraphs:
             raise AiError("The AI returned an empty letter")
         for item in written.get("missing_information") or []:

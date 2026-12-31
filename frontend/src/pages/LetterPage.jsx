@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { PARTY_TEXT, api, formatDate, formatDateTime, pdfPageLink, today } from '../api.js';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
+import { SendLetter } from '../components/SendLetter.jsx';
 import { Icon, Loading, Menu, Modal, PageHead, Progress, useDialogs } from '../components/ui.jsx';
 import { readDraft, useKeepDraft, useProject, usePoll, useUnsavedWarning } from '../hooks.js';
 
@@ -174,7 +175,7 @@ export function LetterPage() {
         <div className="note bad"><Icon name="alert" /><div>The AI draft failed: {letter.job.error}. Try again, or write the letter by hand.</div></div>
       )}
       {locked && (
-        <div className="note"><Icon name="lock" /><div>Issued {formatDateTime(letter.issued_at)}. It cannot be changed any more. The system does not send letters: download the Word file and send it yourself.</div></div>
+        <div className="note"><Icon name="lock" /><div>Issued {formatDateTime(letter.issued_at)}. It cannot be changed any more. Send it by email from here, or download the Word file.</div></div>
       )}
 
       <div className="split">
@@ -230,6 +231,7 @@ export function LetterPage() {
         </div>
 
         <aside className="side">
+          {locked && <SendLetter projectId={projectId} letterId={letterId} />}
           {!locked && !drafting && (letter.warnings.length > 0 || blanks > 0) && (
             <section className="card">
               <h2>Check before approving</h2>
@@ -305,7 +307,7 @@ export function LetterPage() {
       {issue && (
         <Modal title="Issue this letter" onClose={() => setIssue(null)}>
           <form className="stack" onSubmit={async (e) => { e.preventDefault(); const values = issue; setIssue(null); await action('issue', values, 'Issued and added to the register'); }}>
-            <p>The letter gets its number and date and goes into the register. After that it cannot be changed. It is not sent.</p>
+            <p>The letter gets its number and date and goes into the register. After that it cannot be changed. It is not sent yet: you send it in the next step.</p>
             <label>Letter number<input value={issue.letter_no} onChange={(e) => setIssue({ ...issue, letter_no: e.target.value })} required /></label>
             <label>Date<input type="date" value={issue.letter_date} onChange={(e) => setIssue({ ...issue, letter_date: e.target.value })} required /></label>
             <div className="actions end">

@@ -42,7 +42,8 @@ export function LettersPage() {
   return (
     <>
       <PageHead title="Letters">
-        <Link className="button" to={`${base}/incoming/new`}><Icon name="mail" />Enter received letter</Link>
+        <Link className="button" to={`${base}/incoming/new`}><Icon name="plus" />Enter received letter</Link>
+        <Link className="button secondary" to={`${base}/mail`}><Icon name="mail" />Choose from Gmail</Link>
         <button className="secondary" onClick={newLetter}><Icon name="pen" />Write by hand</button>
       </PageHead>
       <ErrorMessage error={error} />
@@ -55,7 +56,7 @@ export function LettersPage() {
         {!incoming && !error && <Loading />}
         {incoming?.length === 0 && (
           <Empty icon="mail" title="No letters received yet" action={<Link className="button" to={`${base}/incoming/new`}>Enter received letter</Link>}>
-            Paste an email or letter from the contractor or the Authority, then ask for a draft reply.
+            Choose an email from Gmail, or paste a letter from the contractor or the Authority. Then ask for a draft reply.
           </Empty>
         )}
         {incoming?.length > 0 && (
@@ -119,6 +120,7 @@ export function LettersPage() {
                       <span className={`status ${l.status}`}>{LETTER_STATUS_TEXT[l.status]}</span>
                       {['waiting', 'running'].includes(l.draft_job_status) && <div className="muted small">AI is writing…</div>}
                       {l.draft_job_status === 'failed' && l.status === 'draft' && <div className="danger-text small">AI draft failed</div>}
+                      {l.sent_at && <div className="muted small">Emailed {formatDate(l.sent_at)}</div>}
                       {l.warning_count > 0 && l.status !== 'issued' && <div className="small">{l.warning_count} point{l.warning_count === 1 ? '' : 's'} to check</div>}
                     </span>
                   </td>

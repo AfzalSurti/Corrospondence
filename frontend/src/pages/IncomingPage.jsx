@@ -1,7 +1,7 @@
 // Enter or view an incoming letter (email or scanned letter), attach PDFs, and ask for a draft reply.
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
-import { AGREEMENT_TYPES, LETTER_STATUS_TEXT, api, formatBytes, today, uploadAttachment } from '../api.js';
+import { AGREEMENT_TYPES, ATTACHMENT_TYPES, LETTER_STATUS_TEXT, api, formatBytes, today, uploadAttachment } from '../api.js';
 import { ReplyBy } from '../components/Deadlines.jsx';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
 import { Icon, Loading, Menu, PageHead, useDialogs } from '../components/ui.jsx';
@@ -133,7 +133,7 @@ export function IncomingPage() {
               placeholder="e.g. Reject the extension request; ask for a revised programme within 7 days under Clause 14.2" />
           </label>
           <button onClick={draftReply} disabled={drafting || saving}><Icon name="spark" />{drafting ? 'Starting…' : dirty ? 'Save and draft reply' : 'Draft reply with AI'}</button>
-          <p className="hint">Every quote is checked against the stored clause text. You review and approve the letter; the system never sends it.</p>
+          <p className="hint">Every quote is checked against the stored clause text. You review and approve the letter; nothing is sent until you press Send.</p>
           {incoming?.replies.length > 0 && (
             <div>
               <h3 style={{ marginBottom: 6 }}>Replies</h3>
@@ -154,6 +154,9 @@ export function IncomingPage() {
         {!isNew && <Menu items={[{ label: 'Delete received letter', danger: true, onClick: removeIncoming }]} />}
       </PageHead>
       <ErrorMessage error={error} />
+      {incoming?.mail_message_id && !incoming.replies.length && (
+        <div className="note"><Icon name="mail" /><div>Brought in from Gmail ({incoming.mail_from}). Check the sender, letter number and dates before you draft the reply.</div></div>
+      )}
       <div className="split">
         <form className="card stack" onSubmit={save}>
           <label>Letter or email text
@@ -163,6 +166,7 @@ export function IncomingPage() {
           <div className="grid">
             <label>From
               <select value={form.from_party} onChange={set('from_party')}>
+                {!form.from_party && <option value="">Choose</option>}
                 <option value="contractor">Contractor</option>
                 <option value="authority">Authority</option>
                 <option value="other">Other</option>
@@ -170,6 +174,7 @@ export function IncomingPage() {
             </label>
             <label>Agreement it concerns
               <select value={form.agreement_type} onChange={set('agreement_type')}>
+                {!form.agreement_type && <option value="">Choose</option>}
                 {Object.entries(AGREEMENT_TYPES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
               </select>
             </label>
@@ -201,10 +206,10 @@ export function IncomingPage() {
           <label className="drop">
             <Icon name="upload" size={26} />
             <span>
-              <strong>{files.length ? files.map((f) => f.name).join(', ') : 'Attach PDFs'}</strong>
-              <span className="muted">{files.length ? 'Added when you save' : 'Optional, up to 25 MB each'}</span>
+              <strong>{files.length ? files.map((f) => f.name).join(', ') : 'Attach files'}</strong>
+              <span className="muted">{files.length ? 'Added when you save' : 'PDF, Word, Excel or photo, up to 25 MB each'}</span>
             </span>
-            <input type="file" accept="application/pdf,.pdf" multiple onChange={(e) => setFiles([...e.target.files])} />
+            <input type="file" accept={Object.keys(ATTACHMENT_TYPES).map((x) => `.${x}`).join()} multiple onChange={(e) => setFiles([...e.target.files])} />
           </label>
           <div className="actions">
             <button type="submit" disabled={saving || (!isNew && !dirty)}>{saving ? 'Saving…' : isNew ? 'Save and continue' : 'Save changes'}</button>
