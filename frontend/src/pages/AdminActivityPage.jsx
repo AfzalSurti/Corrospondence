@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { Link } from 'react-router';
 import { api, formatDateTime } from '../api.js';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
+import { Empty, Loading, PageHead } from '../components/ui.jsx';
 
 const ACTION_TEXT = {
   login: 'Logged in',
@@ -34,7 +35,7 @@ const ACTION_TEXT = {
 };
 
 export function AdminActivityPage() {
-  const [rows, setRows] = useState([]);
+  const [rows, setRows] = useState(null);
   const [error, setError] = useState(null);
 
   useEffect(() => {
@@ -43,25 +44,32 @@ export function AdminActivityPage() {
 
   return (
     <>
-      <h1>Activity</h1>
+      <PageHead title="Activity" intro="Who did what, newest first. The latest 300 actions are shown." />
       <ErrorMessage error={error} />
-      <table>
-        <thead><tr><th>When</th><th>Who</th><th>What</th><th>Project</th></tr></thead>
-        <tbody>
-          {rows.map((r) => (
-            <tr key={r.id}>
-              <td>{formatDateTime(r.created_at)}</td>
-              <td>{r.user_name ?? '—'}</td>
-              <td>
-                {ACTION_TEXT[r.action] ?? r.action}
-                {r.details?.file_name && ` "${r.details.file_name}"`}
-                {r.details?.email && ` ${r.details.email}`}
-              </td>
-              <td>{r.project_id ? <Link to={`/projects/${r.project_id}`}>{r.project_name || `Project ${r.project_id}`}</Link> : '—'}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+      {!rows && !error && <Loading />}
+      {rows && (
+        <section className="card flush">
+          {rows.length === 0 ? <Empty icon="clock" title="Nothing yet" /> : (
+            <table>
+              <thead><tr><th>What</th><th>Who</th><th>Project</th><th>When</th></tr></thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr key={r.id}>
+                    <td className="main">
+                      <strong>{ACTION_TEXT[r.action] ?? r.action}</strong>
+                      {r.details?.file_name && ` “${r.details.file_name}”`}
+                      {r.details?.email && ` ${r.details.email}`}
+                    </td>
+                    <td data-l="Who">{r.user_name ?? '—'}</td>
+                    <td data-l="Project">{r.project_id ? <Link to={`/projects/${r.project_id}`}>{r.project_name || `Project ${r.project_id}`}</Link> : '—'}</td>
+                    <td data-l="When" className="nowrap">{formatDateTime(r.created_at)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </section>
+      )}
     </>
   );
 }

@@ -108,3 +108,11 @@ export function formatDate(value) {
 export function pdfPageLink(projectId, documentId, page) {
   return `/api/projects/${projectId}/documents/${documentId}/file${page ? `#page=${page}` : ''}`;
 }
+
+// Today's date on this computer as YYYY-MM-DD (toISOString would give yesterday early in the morning in India).
+export function today() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+export const projectName = (p) => p?.name || p?.name_of_work?.slice(0, 80) || p?.code || (p ? `Project ${p.id}` : '');

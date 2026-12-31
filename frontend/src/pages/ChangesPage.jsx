@@ -4,14 +4,15 @@ import { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { AGREEMENT_TYPES, CHANGE_TEXT, SOURCE_TEXT, api, formatDate, formatDateTime, pdfPageLink } from '../api.js';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
-import { ProjectNav } from '../components/ProjectNav.jsx';
+import { Empty, Icon, Loading, PageHead, useDialogs } from '../components/ui.jsx';
 import { useProject } from '../hooks.js';
 
 const STATUS_TABS = [['suggested', 'To check'], ['confirmed', 'Confirmed'], ['rejected', 'Rejected']];
 
 export function ChangesPage() {
   const { projectId } = useParams();
-  const [project, reloadProject] = useProject(projectId);
+  const { confirm, toast } = useDialogs();
+  const [project, reloadProject] = useProject();
   const [status, setStatus] = useState('suggested');
   const [agreementType, setAgreementType] = useState('');
   const [changes, setChanges] = useState(null);
@@ -21,18 +22,21 @@ export function ChangesPage() {
   const load = useCallback(() => {
     const q = new URLSearchParams({ status });
     if (agreementType) q.set('agreement_type', agreementType);
-    api(`/projects/${projectId}/clause-changes?${q}`)
+    return api(`/projects/${projectId}/clause-changes?${q}`)
       .then((rows) => { setChanges(rows); setSelected(new Set()); })
       .catch(setError);
   }, [projectId, status, agreementType]);
   useEffect(() => {
+    setChanges(null);
     load();
   }, [load]);
 
-  async function decide(change, body) {
+  async function decide(change, body, message) {
+    setError(null);
     try {
       await api(`/projects/${projectId}/clause-changes/${change.id}`, { method: 'PATCH', body });
-      load();
+      toast(message);
+      await load();
       reloadProject();
     } catch (err) {
       setError(err);
@@ -40,7 +44,8 @@ export function ChangesPage() {
   }
 
   async function bulk(newStatus) {
-    if (!window.confirm(`${newStatus === 'confirmed' ? 'Confirm' : 'Reject'} ${selected.size} changes?`)) return;
+    const yes = newStatus === 'confirmed';
+    if (!(await confirm({ title: `${yes ? 'Confirm' : 'Reject'} ${selected.size} changes?`, text: yes ? 'They will be used for the clause in force and in letters.' : 'They will not be used.', action: yes ? 'Confirm all' : 'Reject all', danger: !yes }))) return;
     try {
       await api(`/projects/${projectId}/clause-changes/bulk`, { method: 'POST', body: { ids: [...selected], status: newStatus } });
       load();
@@ -56,22 +61,19 @@ export function ChangesPage() {
     setSelected(next);
   };
 
+  const pending = project?.counts?.pending_changes;
   return (
     <>
-      <ProjectNav projectId={projectId} title={project?.name || project?.code} counts={project?.counts} />
-      <h1>Clause changes</h1>
-      <p className="muted">
-        Part II and corrigenda change Part I clauses. The software suggests each change from wording such as
-        “substitute”, “delete”, “add the following” and “shall be read as”. Check each one against the PDF page and confirm or reject it.
-        Only confirmed changes are used for the clause in force.
-      </p>
-      <div className="toolbar">
-        <nav className="tabs small-tabs">
+      <PageHead title="Clause changes"
+        intro="Part II and corrigenda change the Part I clauses. Check each suggestion against the PDF page. Only confirmed changes are used in letters." />
+      <ErrorMessage error={error} />
+      <div className="toolbar bulk">
+        <div className="segments">
           {STATUS_TABS.map(([k, v]) => (
-            <button key={k} className={`tab ${status === k ? 'active' : ''}`} onClick={() => setStatus(k)}>{v}</button>
+            <button key={k} aria-pressed={status === k} onClick={() => setStatus(k)}>{v}{k === 'suggested' && pending ? ` (${pending})` : ''}</button>
           ))}
-        </nav>
-        <select value={agreementType} onChange={(e) => setAgreementType(e.target.value)}>
+        </div>
+        <select aria-label="Agreement" value={agreementType} onChange={(e) => setAgreementType(e.target.value)}>
           <option value="">Both agreements</option>
           {Object.entries(AGREEMENT_TYPES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
         </select>
@@ -83,10 +85,16 @@ export function ChangesPage() {
           </label>
         )}
         {selected.size > 0 && status !== 'confirmed' && <button onClick={() => bulk('confirmed')}>Confirm {selected.size}</button>}
-        {selected.size > 0 && status !== 'rejected' && <button className="danger" onClick={() => bulk('rejected')}>Reject {selected.size}</button>}
+        {selected.size > 0 && status !== 'rejected' && <button className="danger-outline" onClick={() => bulk('rejected')}>Reject {selected.size}</button>}
       </div>
-      <ErrorMessage error={error} />
-      {changes?.length === 0 && <p className="muted">Nothing here.</p>}
+      {!changes && !error && <Loading />}
+      {changes?.length === 0 && (
+        <div className="card">
+          {status === 'suggested'
+            ? <Empty icon="check" title="Nothing to check">New suggestions appear here after an agreement has been read.</Empty>
+            : <Empty icon="swap" title={`No ${status} changes`} />}
+        </div>
+      )}
       {changes?.map((c) => (
         <ChangeCard key={c.id} projectId={projectId} change={c} checked={selected.has(c.id)} onToggle={() => toggle(c.id)} onDecide={decide} />
       ))}
@@ -97,46 +105,56 @@ export function ChangesPage() {
 function ChangeCard({ projectId, change: c, checked, onToggle, onDecide }) {
   const [target, setTarget] = useState(c.target_clause_no);
   const [type, setType] = useState(c.change_type);
+  const [busy, setBusy] = useState(false);
   const edited = target !== c.target_clause_no || type !== c.change_type;
-  const fix = () => onDecide(c, { target_clause_no: target, change_type: type });
+  const correction = edited ? { target_clause_no: target, change_type: type } : {};
+  const source = `${SOURCE_TEXT[c.new_source]}${c.new_source_date ? `, ${formatDate(c.new_source_date)}` : ''}`;
+  async function decide(body, message) {
+    setBusy(true);
+    await onDecide(c, body, message);
+    setBusy(false);
+  }
+  const page = (documentId, no) => no && <a className="small" href={pdfPageLink(projectId, documentId, no)} target="_blank" rel="noreferrer">Page {no}</a>;
 
   return (
-    <section className={`card change ${c.status}`}>
+    <section className="card">
       <div className="change-head">
-        <label className="inline"><input type="checkbox" checked={checked} onChange={onToggle} /></label>
-        <strong>
-          {SOURCE_TEXT[c.new_source]}{c.new_source_date ? ` dated ${formatDate(c.new_source_date)}` : ''}
-        </strong>
-        <select value={type} onChange={(e) => setType(e.target.value)}>
-          {Object.entries(CHANGE_TEXT).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-        </select>
-        <span>clause</span>
-        <input className="short" value={target} onChange={(e) => setTarget(e.target.value)} />
-        {edited && <button className="secondary" onClick={fix}>Save correction</button>}
-        <span className="muted small">{AGREEMENT_TYPES[c.agreement_type]}</span>
-        <Link className="small" to={`/projects/${projectId}/clauses?agreement_type=${c.agreement_type}&clause_no=${c.target_clause_no}`}>Clause in force</Link>
+        <input type="checkbox" checked={checked} onChange={onToggle} aria-label={`Select the change to clause ${c.target_clause_no}`} />
+        <div>
+          <h2>{source}: {CHANGE_TEXT[c.change_type].toLowerCase()}{c.change_type === 'new' ? '' : ' clause'} {c.target_clause_no}</h2>
+          <div className="meta">
+            <span>{AGREEMENT_TYPES[c.agreement_type]}</span>
+            <Link to={`/projects/${projectId}/clauses?agreement_type=${c.agreement_type}&clause_no=${encodeURIComponent(c.target_clause_no)}`}>Clause in force</Link>
+          </div>
+        </div>
       </div>
-      {c.evidence && <p className="muted small">Why suggested{c.found_by === 'ai' ? ' (AI)' : ''}: “{c.evidence}”</p>}
+      {c.evidence && <p className="small muted" style={{ marginBottom: 14 }}>Suggested because of the words “{c.evidence}”{c.found_by === 'ai' ? ' (found by AI)' : ''}</p>}
       <div className="compare">
         <div>
-          <h4>
-            Part I clause {c.target_clause_no}{' '}
-            {c.old_clause_id && c.old_page_from ? <a href={pdfPageLink(projectId, c.old_document_id, c.old_page_from)} target="_blank" rel="noreferrer">p. {c.old_page_from}</a> : null}
-          </h4>
-          <div className="clause-text small">{c.old_text ?? <span className="muted">No Part I clause with this number was found.</span>}</div>
+          <div className="card-head" style={{ margin: 0 }}><h4>Part I, clause {c.target_clause_no}</h4>{c.old_clause_id && page(c.old_document_id, c.old_page_from)}</div>
+          {c.old_text ? <div className="clause-text">{c.old_text}</div> : <p className="muted" style={{ marginTop: 8 }}>No Part I clause with this number was found.</p>}
         </div>
         <div>
-          <h4>
-            New text{' '}
-            {c.new_page_from && <a href={pdfPageLink(projectId, c.new_document_id, c.new_page_from)} target="_blank" rel="noreferrer">p. {c.new_page_from}</a>}
-          </h4>
-          <div className="clause-text small">{c.new_text}</div>
+          <div className="card-head" style={{ margin: 0 }}><h4>{SOURCE_TEXT[c.new_source]}</h4>{page(c.new_document_id, c.new_page_from)}</div>
+          <div className="clause-text">{c.new_text}</div>
         </div>
       </div>
+      <details style={{ marginBottom: 16 }}>
+        <summary>Wrong clause or type? Correct it</summary>
+        <div className="sentence" style={{ marginBottom: 0 }}>
+          <span>This text</span>
+          <select aria-label="Type of change" value={type} onChange={(e) => setType(e.target.value)}>
+            {Object.entries(CHANGE_TEXT).map(([k, v]) => <option key={k} value={k}>{v.toLowerCase()}</option>)}
+          </select>
+          <span>clause</span>
+          <input aria-label="Clause number" value={target} onChange={(e) => setTarget(e.target.value)} />
+          {edited && <button className="secondary" disabled={busy || !target.trim()} onClick={() => decide(correction, 'Correction saved')}>Save correction</button>}
+        </div>
+      </details>
       <div className="actions">
-        {c.status !== 'confirmed' && <button onClick={() => onDecide(c, { status: 'confirmed', ...(edited ? { target_clause_no: target, change_type: type } : {}) })}>Confirm</button>}
-        {c.status !== 'rejected' && <button className="danger" onClick={() => onDecide(c, { status: 'rejected' })}>Reject</button>}
-        {c.status !== 'suggested' && <button className="secondary" onClick={() => onDecide(c, { status: 'suggested' })}>Back to “to check”</button>}
+        {c.status !== 'confirmed' && <button disabled={busy} onClick={() => decide({ status: 'confirmed', ...correction }, `Clause ${target}: change confirmed`)}><Icon name="check" size={18} />Confirm</button>}
+        {c.status !== 'rejected' && <button disabled={busy} className="danger-outline" onClick={() => decide({ status: 'rejected' }, `Clause ${c.target_clause_no}: change rejected`)}>Reject</button>}
+        {c.status !== 'suggested' && <button disabled={busy} className="secondary" onClick={() => decide({ status: 'suggested' }, 'Moved back to “To check”')}>Check again</button>}
         {c.confirmed_by_name && <span className="muted small">{c.status === 'confirmed' ? 'Confirmed' : 'Decided'} by {c.confirmed_by_name}, {formatDateTime(c.confirmed_at)}</span>}
       </div>
     </section>

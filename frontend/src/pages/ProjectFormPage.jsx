@@ -3,6 +3,8 @@ import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { api } from '../api.js';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
+import { Loading, PageHead } from '../components/ui.jsx';
+import { useProject } from '../hooks.js';
 
 const PROJECT_FIELDS = [
   ['code', 'Project code', 'e.g. GSAE2601R'],
@@ -14,7 +16,7 @@ const PROJECT_FIELDS = [
   ['chainage_to', 'Chainage to', 'e.g. 187+990'],
   ['length_km', 'Length (km)', 'e.g. 105.59'],
   ['contract_type', 'Contract type', 'e.g. Item Rate'],
-  ['letter_no_format', 'Letter number pattern', 'e.g. GSAE/SS/{seq}  ({seq} becomes 001, 002…; {year} the year)'],
+  ['letter_no_format', 'Letter number pattern ({seq} = 001, 002…; {year} = year)', 'e.g. GSAE/SS/{seq}'],
 ];
 
 const CONTRACT_FIELDS = [
@@ -25,9 +27,9 @@ const CONTRACT_FIELDS = [
 ];
 
 const PARTIES = [
-  ['authority', 'Authority (Client)'],
-  ['contractor', 'Contractor'],
-  ['ae_firm', 'Our firm (Authority Engineer)'],
+  ['authority', 'Authority (Client)', 'Used to address letters.'],
+  ['contractor', 'Contractor', 'Used to address letters.'],
+  ['ae_firm', 'Our firm (Authority Engineer)', 'The signatory appears at the end of each letter.'],
 ];
 
 const PARTY_FIELDS = [
@@ -83,6 +85,7 @@ function toBody(form) {
 export function ProjectFormPage() {
   const { projectId } = useParams();
   const navigate = useNavigate();
+  const [, reloadProject] = useProject();
   const [form, setForm] = useState(projectId ? null : emptyForm());
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -91,7 +94,7 @@ export function ProjectFormPage() {
     if (projectId) api(`/projects/${projectId}`).then((p) => setForm(toForm(p))).catch(setError);
   }, [projectId]);
 
-  if (!form) return error ? <ErrorMessage error={error} /> : <p className="muted">Loading…</p>;
+  if (!form) return error ? <ErrorMessage error={error} /> : <Loading />;
 
   const set = (key) => (e) => setForm({ ...form, [key]: e.target.value });
   const setParty = (type, key) => (e) =>
@@ -107,6 +110,7 @@ export function ProjectFormPage() {
       const saved = projectId
         ? await api(`/projects/${projectId}`, { method: 'PATCH', body: toBody(form) })
         : await api('/projects', { method: 'POST', body: toBody(form) });
+      reloadProject();
       navigate(`/projects/${saved.id}`);
     } catch (err) {
       setError(err);
@@ -116,61 +120,50 @@ export function ProjectFormPage() {
   }
 
   const field = ([key, label, placeholder, kind], value, onChange) => (
-    <label key={key}>
+    <label key={key} className={kind === 'textarea' ? 'span' : ''}>
       {label}
       {kind === 'textarea'
         ? <textarea value={value} onChange={onChange} placeholder={placeholder} rows={3} />
         : <input value={value} onChange={onChange} placeholder={placeholder} />}
     </label>
   );
+  const section = (key, title, hint, children) => (
+    <section key={key} className="card form-section">
+      <div><h2>{title}</h2>{hint && <p>{hint}</p>}</div>
+      <div>{children}</div>
+    </section>
+  );
 
   return (
-    <form onSubmit={submit} className="project-form">
-      <div className="page-head">
-        <h1>{projectId ? 'Edit project' : 'New project'}</h1>
-        <span className="muted">Every field is optional. Fill in what you have; add the rest later.</span>
-      </div>
+    <form onSubmit={submit}>
+      <PageHead
+        title={projectId ? 'Edit project' : 'New project'}
+        intro="Every field is optional. Fill in what you have and add the rest later."
+        back={projectId ? { to: `/projects/${projectId}`, label: 'Project overview' } : { to: '/', label: 'Projects' }}
+      />
       <ErrorMessage error={error} />
-
-      <fieldset>
-        <legend>Project</legend>
-        <div className="grid">{PROJECT_FIELDS.map((f) => field(f, form[f[0]], set(f[0])))}</div>
-      </fieldset>
-
-      <fieldset>
-        <legend>Contract</legend>
-        <div className="grid">{CONTRACT_FIELDS.map((f) => field(f, form[f[0]], set(f[0])))}</div>
-      </fieldset>
-
-      {PARTIES.map(([type, title]) => (
-        <fieldset key={type}>
-          <legend>{title}</legend>
-          <div className="grid">{PARTY_FIELDS.map((f) => field(f, form.parties[type][f[0]], setParty(type, f[0])))}</div>
-        </fieldset>
-      ))}
-
-      <fieldset>
-        <legend>Key dates and references</legend>
-        <table className="dates">
-          <thead><tr><th></th><th>Date</th><th>Letter / reference no.</th></tr></thead>
-          <tbody>
-            {DATE_ROWS.map(([a, k, label]) => {
-              const key = `${a}.${k}`;
-              return (
-                <tr key={key}>
-                  <td>{label}</td>
-                  <td><input type="date" value={form.dates[key].date} onChange={setDate(key, 'date')} /></td>
-                  <td><input value={form.dates[key].reference_no} onChange={setDate(key, 'reference_no')} /></td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </fieldset>
-
-      <div className="actions">
-        <button type="submit" disabled={busy}>{busy ? 'Saving…' : 'Save project'}</button>
-        <Link to={projectId ? `/projects/${projectId}` : '/'}>Cancel</Link>
+      {section('project', 'Project', 'The name and code appear in the project list.',
+        <div className="grid">{PROJECT_FIELDS.map((f) => field(f, form[f[0]], set(f[0])))}</div>)}
+      {section('contract', 'Contract', 'Main figures from the contractor agreement.',
+        <div className="grid">{CONTRACT_FIELDS.map((f) => field(f, form[f[0]], set(f[0])))}</div>)}
+      {PARTIES.map(([type, title, hint]) => section(type, title, hint,
+        <div className="grid">{PARTY_FIELDS.map((f) => field(f, form.parties[type][f[0]], setParty(type, f[0])))}</div>))}
+      {section('dates', 'Key dates', 'Dates and reference numbers of the main documents.',
+        <div className="stack">
+          {DATE_ROWS.map(([a, k, label]) => {
+            const key = `${a}.${k}`;
+            return (
+              <div key={key} className="date-row">
+                <span>{label}</span>
+                <label>Date<input type="date" aria-label={`${label}: date`} value={form.dates[key].date} onChange={setDate(key, 'date')} /></label>
+                <label>Reference no.<input aria-label={`${label}: reference number`} value={form.dates[key].reference_no} onChange={setDate(key, 'reference_no')} /></label>
+              </div>
+            );
+          })}
+        </div>)}
+      <div className="save-bar">
+        <button type="submit" disabled={busy}>{busy ? 'Saving…' : projectId ? 'Save changes' : 'Create project'}</button>
+        <Link className="button secondary" to={projectId ? `/projects/${projectId}` : '/'}>Cancel</Link>
       </div>
     </form>
   );

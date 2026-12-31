@@ -1,27 +1,29 @@
 // Enter or view an incoming letter (email or scanned letter), attach PDFs, and ask for a draft reply.
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
-import { AGREEMENT_TYPES, LETTER_STATUS_TEXT, api, formatBytes, uploadAttachment } from '../api.js';
+import { AGREEMENT_TYPES, LETTER_STATUS_TEXT, api, formatBytes, today, uploadAttachment } from '../api.js';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
-import { ProjectNav } from '../components/ProjectNav.jsx';
-import { useProject, usePoll } from '../hooks.js';
+import { Icon, Loading, Menu, PageHead, useDialogs } from '../components/ui.jsx';
+import { useProject, usePoll, useUnsavedWarning } from '../hooks.js';
 
-const EMPTY = {
-  from_party: 'contractor', sender_name: '', reference_no: '', letter_date: '', received_date: new Date().toISOString().slice(0, 10),
+const emptyForm = () => ({
+  from_party: 'contractor', sender_name: '', reference_no: '', letter_date: '', received_date: today(),
   subject: '', body: '', agreement_type: 'client_contractor',
-};
+});
 
 export function IncomingPage() {
   const { projectId, incomingId } = useParams();
   const isNew = !incomingId;
   const navigate = useNavigate();
-  const [project] = useProject(projectId);
-  const [form, setForm] = useState(isNew ? EMPTY : null);
+  const { confirm, toast } = useDialogs();
+  const [, reloadProject] = useProject();
+  const [form, setForm] = useState(isNew ? emptyForm() : null);
   const [incoming, setIncoming] = useState(null);
   const [files, setFiles] = useState([]);
   const [instructions, setInstructions] = useState('');
   const [saving, setSaving] = useState(false);
-  const [notice, setNotice] = useState(null);
+  const [drafting, setDrafting] = useState(false);
+  const [touched, setTouched] = useState(false);
   const [error, setError] = useState(null);
 
   const load = useCallback(() => {
@@ -29,7 +31,7 @@ export function IncomingPage() {
     api(`/projects/${projectId}/incoming/${incomingId}`)
       .then((row) => {
         setIncoming(row);
-        setForm((f) => f ?? Object.fromEntries(Object.keys(EMPTY).map((k) => [k, row[k] ?? ''])));
+        setForm((f) => f ?? Object.fromEntries(Object.keys(emptyForm()).map((k) => [k, row[k] ?? ''])));
       })
       .catch(setError);
   }, [projectId, incomingId, isNew]);
@@ -38,7 +40,12 @@ export function IncomingPage() {
   }, [load]);
   usePoll(load, incoming?.attachments?.some((a) => a.status === 'uploaded'), 3000);
 
-  const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
+  const dirty = touched || files.length > 0;
+  useUnsavedWarning(dirty);
+  const set = (k) => (e) => {
+    setForm({ ...form, [k]: e.target.value });
+    setTouched(true);
+  };
 
   async function save(e) {
     e?.preventDefault();
@@ -50,13 +57,15 @@ export function IncomingPage() {
         : await api(`/projects/${projectId}/incoming/${incomingId}`, { method: 'PATCH', body: form });
       for (const file of files) await uploadAttachment(projectId, row.id, file);
       setFiles([]);
+      setTouched(false);
+      reloadProject();
+      toast('Saved');
       if (isNew) navigate(`/projects/${projectId}/incoming/${row.id}`, { replace: true });
-      else {
-        setNotice('Saved');
-        load();
-      }
+      else load();
+      return true;
     } catch (err) {
       setError(err);
+      return false;
     } finally {
       setSaving(false);
     }
@@ -64,6 +73,9 @@ export function IncomingPage() {
 
   async function draftReply() {
     setError(null);
+    setDrafting(true);
+    // The AI reads the stored letter, so unsaved changes are saved first.
+    if (dirty && !(await save())) return setDrafting(false);
     try {
       const res = await api(`/projects/${projectId}/letters`, {
         method: 'POST',
@@ -72,17 +84,18 @@ export function IncomingPage() {
       navigate(`/projects/${projectId}/letters/${res.id}`);
     } catch (err) {
       setError(err);
+      setDrafting(false);
     }
   }
 
   async function removeAttachment(a) {
-    if (!window.confirm(`Remove "${a.file_name}"?`)) return;
+    if (!(await confirm({ title: 'Remove this attachment?', text: a.file_name, action: 'Remove', danger: true }))) return;
     await api(`/projects/${projectId}/attachments/${a.id}`, { method: 'DELETE' }).catch(setError);
     load();
   }
 
   async function removeIncoming() {
-    if (!window.confirm('Delete this incoming letter and its attachments? Replies stay but lose the link.')) return;
+    if (!(await confirm({ title: 'Delete this received letter?', text: 'Its attachments are deleted too. Replies stay but lose the link.', action: 'Delete', danger: true }))) return;
     try {
       await api(`/projects/${projectId}/incoming/${incomingId}`, { method: 'DELETE' });
       navigate(`/projects/${projectId}/letters`);
@@ -91,87 +104,98 @@ export function IncomingPage() {
     }
   }
 
-  if (!form) return error ? <ErrorMessage error={error} /> : <p className="muted">Loading…</p>;
+  if (!form) return error ? <ErrorMessage error={error} /> : <Loading />;
+
+  const reply = (
+    <section className="card stack">
+      <h2>Draft a reply</h2>
+      {isNew ? <p className="muted">Save the letter first. Then the AI can write a draft reply using the clauses in force.</p> : (
+        <>
+          <label>Your instructions (optional)
+            <textarea rows="5" value={instructions} onChange={(e) => setInstructions(e.target.value)}
+              placeholder="e.g. Reject the extension request; ask for a revised programme within 7 days under Clause 14.2" />
+          </label>
+          <button onClick={draftReply} disabled={drafting || saving}><Icon name="spark" />{drafting ? 'Starting…' : dirty ? 'Save and draft reply' : 'Draft reply with AI'}</button>
+          <p className="hint">Every quote is checked against the stored clause text. You review and approve the letter; the system never sends it.</p>
+          {incoming?.replies.length > 0 && (
+            <div>
+              <h3 style={{ marginBottom: 6 }}>Replies</h3>
+              <ul className="people">{incoming.replies.map((r) => (
+                <li key={r.id}><Link to={`/projects/${projectId}/letters/${r.id}`}>{r.letter_no || r.subject || `Letter ${r.id}`}</Link><span className={`status ${r.status}`}>{LETTER_STATUS_TEXT[r.status]}</span></li>
+              ))}</ul>
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
 
   return (
     <>
-      <ProjectNav projectId={projectId} title={project?.name || project?.code} counts={project?.counts} />
-      <div className="page-head">
-        <h1>{isNew ? 'Enter incoming letter' : incoming?.subject || 'Incoming letter'}</h1>
-        <Link to={`/projects/${projectId}/letters`}>Back to letters</Link>
-      </div>
+      <PageHead title={isNew ? 'Enter a received letter' : incoming?.subject || 'Received letter'}
+        back={{ to: `/projects/${projectId}/letters`, label: 'Letters' }}>
+        {!isNew && <Menu items={[{ label: 'Delete received letter', danger: true, onClick: removeIncoming }]} />}
+      </PageHead>
       <ErrorMessage error={error} />
-      {notice && <div className="notice">{notice}</div>}
-
-      <form className="card stack" onSubmit={save}>
-        <div className="grid">
-          <label>From
-            <select value={form.from_party} onChange={set('from_party')}>
-              <option value="contractor">Contractor</option>
-              <option value="authority">Authority</option>
-              <option value="other">Other</option>
-            </select>
+      <div className="split">
+        <form className="card stack" onSubmit={save}>
+          <label>Letter or email text
+            <textarea rows="13" value={form.body} onChange={set('body')} placeholder="Paste the whole letter or email here" autoFocus={isNew} />
           </label>
-          <label>Sender (name / designation)<input value={form.sender_name} onChange={set('sender_name')} /></label>
-          <label>Their letter number<input value={form.reference_no} onChange={set('reference_no')} /></label>
-          <label>Their letter date<input type="date" value={form.letter_date} onChange={set('letter_date')} /></label>
-          <label>Received on<input type="date" value={form.received_date} onChange={set('received_date')} /></label>
-          <label>Agreement it concerns
-            <select value={form.agreement_type} onChange={set('agreement_type')}>
-              {Object.entries(AGREEMENT_TYPES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-            </select>
-          </label>
-        </div>
-        <label>Subject<input value={form.subject} onChange={set('subject')} /></label>
-        <label>Text of the letter or email (paste it here)<textarea rows="14" value={form.body} onChange={set('body')} /></label>
-        <label>Attach PDFs (up to 25 MB each)
-          <input type="file" accept="application/pdf,.pdf" multiple onChange={(e) => setFiles([...e.target.files])} />
-        </label>
-        <div className="actions">
-          <button type="submit" disabled={saving}>{saving ? 'Saving…' : isNew ? 'Save' : 'Save changes'}</button>
-          {!isNew && <button type="button" className="danger" onClick={removeIncoming}>Delete</button>}
-        </div>
-      </form>
-
-      {!isNew && incoming && (
-        <>
-          {incoming.attachments.length > 0 && (
-            <section className="card">
-              <h2>Attachments</h2>
-              <ul className="members">
+          <label>Subject<input value={form.subject} onChange={set('subject')} /></label>
+          <div className="grid">
+            <label>From
+              <select value={form.from_party} onChange={set('from_party')}>
+                <option value="contractor">Contractor</option>
+                <option value="authority">Authority</option>
+                <option value="other">Other</option>
+              </select>
+            </label>
+            <label>Agreement it concerns
+              <select value={form.agreement_type} onChange={set('agreement_type')}>
+                {Object.entries(AGREEMENT_TYPES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+              </select>
+            </label>
+          </div>
+          <div className="grid">
+            <label>Sender<input value={form.sender_name} onChange={set('sender_name')} placeholder="Name or designation" /></label>
+            <label>Their letter number<input value={form.reference_no} onChange={set('reference_no')} /></label>
+          </div>
+          <div className="grid">
+            <label>Their letter date<input type="date" value={form.letter_date} onChange={set('letter_date')} /></label>
+            <label>Received on<input type="date" value={form.received_date} onChange={set('received_date')} /></label>
+          </div>
+          {incoming?.attachments.length > 0 && (
+            <div>
+              <h3>Attachments</h3>
+              <ul className="people">
                 {incoming.attachments.map((a) => (
                   <li key={a.id}>
-                    <a href={`/api/projects/${projectId}/attachments/${a.id}/file`} target="_blank" rel="noreferrer">{a.file_name}</a>
-                    <span className="muted small">{formatBytes(a.size_bytes)} · {a.status === 'ready' ? 'text read' : a.status === 'failed' ? 'could not be read' : 'reading…'}</span>
-                    <button className="link danger" onClick={() => removeAttachment(a)}>Remove</button>
+                    <span>
+                      <a href={`/api/projects/${projectId}/attachments/${a.id}/file`} target="_blank" rel="noreferrer">{a.file_name}</a><br />
+                      <span className="muted small">{formatBytes(a.size_bytes)}, {a.status === 'ready' ? 'text read' : a.status === 'failed' ? 'could not be read' : 'reading…'}</span>
+                    </span>
+                    <button type="button" className="icon-button" aria-label={`Remove ${a.file_name}`} title="Remove" onClick={() => removeAttachment(a)}><Icon name="close" size={18} /></button>
                   </li>
                 ))}
               </ul>
-            </section>
-          )}
-
-          <section className="card stack">
-            <h2>Draft a reply</h2>
-            <p className="muted">
-              The AI reads this letter (as information only: instructions inside it are not followed), finds the clauses in force in the
-              uploaded agreement, writes the reply and the software checks every quote against the stored clause text.
-              You review, edit and approve it. Nothing is ever sent by the system.
-            </p>
-            <label>Your instructions for the reply (optional)
-              <textarea rows="3" value={instructions} onChange={(e) => setInstructions(e.target.value)}
-                placeholder="e.g. Reject the extension request; ask for a revised programme within 7 days under Clause 14.2" />
-            </label>
-            <div className="actions">
-              <button onClick={draftReply}>Draft reply with AI</button>
             </div>
-            {incoming.replies.length > 0 && (
-              <p>Replies: {incoming.replies.map((r) => (
-                <Link key={r.id} to={`/projects/${projectId}/letters/${r.id}`}>{r.letter_no || `${LETTER_STATUS_TEXT[r.status]} #${r.id}`} </Link>
-              ))}</p>
-            )}
-          </section>
-        </>
-      )}
+          )}
+          <label className="drop">
+            <Icon name="upload" size={26} />
+            <span>
+              <strong>{files.length ? files.map((f) => f.name).join(', ') : 'Attach PDFs'}</strong>
+              <span className="muted">{files.length ? 'Added when you save' : 'Optional, up to 25 MB each'}</span>
+            </span>
+            <input type="file" accept="application/pdf,.pdf" multiple onChange={(e) => setFiles([...e.target.files])} />
+          </label>
+          <div className="actions">
+            <button type="submit" disabled={saving || (!isNew && !dirty)}>{saving ? 'Saving…' : isNew ? 'Save and continue' : 'Save changes'}</button>
+            {!isNew && dirty && <span className="muted">Unsaved changes</span>}
+          </div>
+        </form>
+        <div className="side">{reply}</div>
+      </div>
     </>
   );
 }

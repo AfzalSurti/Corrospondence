@@ -1,29 +1,35 @@
-// Letters of a project: incoming letters (to reply to) and our letter register.
+// Letters of a project: letters received (to reply to) and our letter register.
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { LETTER_STATUS_TEXT, PARTY_TEXT, api, formatDate } from '../api.js';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
-import { ProjectNav } from '../components/ProjectNav.jsx';
-import { useProject } from '../hooks.js';
+import { Empty, Icon, Loading, PageHead } from '../components/ui.jsx';
 
 export function LettersPage() {
   const { projectId } = useParams();
   const navigate = useNavigate();
-  const [project] = useProject(projectId);
+  const base = `/projects/${projectId}`;
   const [letters, setLetters] = useState(null);
   const [incoming, setIncoming] = useState(null);
   const [status, setStatus] = useState('');
   const [q, setQ] = useState('');
   const [error, setError] = useState(null);
 
+  // The register follows the search box, shortly after typing stops.
   const load = useCallback(() => {
     const params = new URLSearchParams();
     if (status) params.set('status', status);
-    if (q) params.set('q', q);
-    api(`/projects/${projectId}/letters?${params}`).then(setLetters).catch(setError);
+    if (q.trim()) params.set('q', q.trim());
+    return api(`/projects/${projectId}/letters?${params}`);
   }, [projectId, status, q]);
   useEffect(() => {
-    load();
+    let current = true;
+    const id = setTimeout(() => load().then((rows) => current && setLetters(rows)).catch((err) => current && setError(err)), q ? 300 : 0);
+    return () => {
+      current = false;
+      clearTimeout(id);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [load]);
   useEffect(() => {
     api(`/projects/${projectId}/incoming`).then(setIncoming).catch(setError);
@@ -32,54 +38,48 @@ export function LettersPage() {
   async function newLetter() {
     try {
       const res = await api(`/projects/${projectId}/letters`, { method: 'POST', body: { draft_with_ai: false, body: '' } });
-      navigate(`/projects/${projectId}/letters/${res.id}`);
+      navigate(`${base}/letters/${res.id}`);
     } catch (err) {
       setError(err);
     }
   }
 
+  const waiting = incoming?.filter((i) => !i.replies?.length).length;
   return (
     <>
-      <ProjectNav projectId={projectId} title={project?.name || project?.code} counts={project?.counts} />
-      <div className="page-head">
-        <h1>Letters</h1>
-        <div className="actions">
-          <Link className="button" to={`/projects/${projectId}/incoming/new`}>Enter incoming letter</Link>
-          <button className="secondary" onClick={newLetter}>Write a letter by hand</button>
-        </div>
-      </div>
+      <PageHead title="Letters">
+        <Link className="button" to={`${base}/incoming/new`}><Icon name="mail" />Enter received letter</Link>
+        <button className="secondary" onClick={newLetter}><Icon name="pen" />Write by hand</button>
+      </PageHead>
       <ErrorMessage error={error} />
 
-      <section className="card">
-        <div className="page-head">
-          <h2>Letter register</h2>
-          <a className="button secondary" href={`/api/projects/${projectId}/letters/register.csv`}>Download register (Excel)</a>
+      <section className="card flush">
+        <div className="card-head">
+          <h2>Received</h2>
+          {waiting > 0 && <span className="status wait">{waiting} without a reply</span>}
         </div>
-        <form className="toolbar" onSubmit={(e) => { e.preventDefault(); load(); }}>
-          <select value={status} onChange={(e) => setStatus(e.target.value)}>
-            <option value="">All letters</option>
-            {Object.entries(LETTER_STATUS_TEXT).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-          </select>
-          <input className="grow" placeholder="Search subject, letter number or their reference" value={q} onChange={(e) => setQ(e.target.value)} />
-          <button type="submit">Search</button>
-        </form>
-        {letters?.length === 0 && <p className="muted">No letters yet. Enter an incoming letter and ask for a draft reply.</p>}
-        {letters?.length > 0 && (
+        {!incoming && !error && <Loading />}
+        {incoming?.length === 0 && (
+          <Empty icon="mail" title="No letters received yet" action={<Link className="button" to={`${base}/incoming/new`}>Enter received letter</Link>}>
+            Paste an email or letter from the contractor or the Authority, then ask for a draft reply.
+          </Empty>
+        )}
+        {incoming?.length > 0 && (
           <table>
-            <thead><tr><th>Letter No.</th><th>Date</th><th>To</th><th>Subject</th><th>In reply to</th><th>Status</th></tr></thead>
+            <thead><tr><th>Subject</th><th>From</th><th>Received</th><th>Reply</th></tr></thead>
             <tbody>
-              {letters.map((l) => (
-                <tr key={l.id}>
-                  <td className="nowrap">{l.letter_no || <span className="muted">—</span>}</td>
-                  <td className="nowrap">{formatDate(l.letter_date)}</td>
-                  <td>{l.to_name || PARTY_TEXT[l.to_party] || '—'}</td>
-                  <td><Link to={`/projects/${projectId}/letters/${l.id}`}>{l.subject || '(no subject yet)'}</Link></td>
-                  <td className="small">{l.incoming_reference ? `${l.incoming_reference}${l.incoming_date ? ` dt. ${formatDate(l.incoming_date)}` : ''}` : '—'}</td>
-                  <td className="nowrap">
-                    <span className={`status ${l.status}`}>{LETTER_STATUS_TEXT[l.status]}</span>
-                    {['waiting', 'running'].includes(l.draft_job_status) && <span className="muted small"> (AI writing…)</span>}
-                    {l.draft_job_status === 'failed' && l.status === 'draft' && <span className="text-danger small"> (AI draft failed)</span>}
-                    {l.warning_count > 0 && l.status !== 'issued' && <span className="badge warn" title="Points to check">{l.warning_count}</span>}
+              {incoming.map((i) => (
+                <tr key={i.id}>
+                  <td className="main">
+                    <Link to={`${base}/incoming/${i.id}`}>{i.subject || 'No subject'}</Link>
+                    <div className="muted small">{[i.reference_no, i.attachment_count > 0 && `${i.attachment_count} attachment${i.attachment_count === 1 ? '' : 's'}`].filter(Boolean).join(' · ')}</div>
+                  </td>
+                  <td data-l="From"><span>{PARTY_TEXT[i.from_party] || '—'}{i.sender_name && <span className="muted small"><br />{i.sender_name}</span>}</span></td>
+                  <td data-l="Received" className="nowrap">{formatDate(i.received_date || i.letter_date) || '—'}</td>
+                  <td data-l="Reply">
+                    {i.replies?.length
+                      ? <span className="meta" style={{ margin: 0 }}>{i.replies.map((r) => <Link key={r.id} to={`${base}/letters/${r.id}`}>{r.letter_no || LETTER_STATUS_TEXT[r.status]}</Link>)}</span>
+                      : <Link to={`${base}/incoming/${i.id}`}>Draft reply</Link>}
                   </td>
                 </tr>
               ))}
@@ -88,23 +88,44 @@ export function LettersPage() {
         )}
       </section>
 
-      <section className="card">
-        <h2>Incoming letters</h2>
-        {incoming?.length === 0 && <p className="muted">None entered yet.</p>}
-        {incoming?.length > 0 && (
+      <section className="card flush">
+        <div className="card-head">
+          <h2>Our letters</h2>
+          <a className="button secondary" href={`/api${base}/letters/register.csv`}><Icon name="download" />Register for Excel</a>
+        </div>
+        <div className="toolbar">
+          <div className="search">
+            <Icon name="search" />
+            <input type="search" aria-label="Search our letters" placeholder="Search subject, letter number or their reference" value={q} onChange={(e) => setQ(e.target.value)} />
+          </div>
+          <div className="segments">
+            {[['', 'All'], ...Object.entries(LETTER_STATUS_TEXT)].map(([k, v]) => <button key={k} aria-pressed={status === k} onClick={() => setStatus(k)}>{v}</button>)}
+          </div>
+        </div>
+        {!letters && !error && <Loading />}
+        {letters?.length === 0 && (q || status
+          ? <Empty icon="search" title="No letter matches">Try other words or choose “All”.</Empty>
+          : <Empty icon="file" title="No letters written yet">Draft replies and issued letters are listed here.</Empty>)}
+        {letters?.length > 0 && (
           <table>
-            <thead><tr><th>Received</th><th>From</th><th>Their ref.</th><th>Subject</th><th>Reply</th></tr></thead>
+            <thead><tr><th>Subject</th><th>Letter no.</th><th>To</th><th>Date</th><th>Status</th></tr></thead>
             <tbody>
-              {incoming.map((i) => (
-                <tr key={i.id}>
-                  <td className="nowrap">{formatDate(i.received_date || i.letter_date)}</td>
-                  <td>{PARTY_TEXT[i.from_party] || '—'}{i.sender_name ? ` – ${i.sender_name}` : ''}</td>
-                  <td className="small">{i.reference_no || '—'}</td>
-                  <td><Link to={`/projects/${projectId}/incoming/${i.id}`}>{i.subject || '(no subject)'}</Link>{i.attachment_count > 0 && <span className="muted small"> · {i.attachment_count} attachment(s)</span>}</td>
-                  <td className="small">
-                    {i.replies?.length
-                      ? i.replies.map((r) => <Link key={r.id} to={`/projects/${projectId}/letters/${r.id}`}>{r.letter_no || LETTER_STATUS_TEXT[r.status]} </Link>)
-                      : <span className="muted">none</span>}
+              {letters.map((l) => (
+                <tr key={l.id}>
+                  <td className="main">
+                    <Link to={`${base}/letters/${l.id}`}>{l.subject || 'No subject yet'}</Link>
+                    {l.incoming_reference && <div className="muted small">In reply to {l.incoming_reference}{l.incoming_date ? `, ${formatDate(l.incoming_date)}` : ''}</div>}
+                  </td>
+                  <td data-l="Letter no." className="nowrap">{l.letter_no || <span className="muted">When issued</span>}</td>
+                  <td data-l="To">{l.to_name || PARTY_TEXT[l.to_party] || '—'}</td>
+                  <td data-l="Date" className="nowrap">{formatDate(l.letter_date) || '—'}</td>
+                  <td data-l="Status">
+                    <span>
+                      <span className={`status ${l.status}`}>{LETTER_STATUS_TEXT[l.status]}</span>
+                      {['waiting', 'running'].includes(l.draft_job_status) && <div className="muted small">AI is writing…</div>}
+                      {l.draft_job_status === 'failed' && l.status === 'draft' && <div className="danger-text small">AI draft failed</div>}
+                      {l.warning_count > 0 && l.status !== 'issued' && <div className="small">{l.warning_count} point{l.warning_count === 1 ? '' : 's'} to check</div>}
+                    </span>
                   </td>
                 </tr>
               ))}

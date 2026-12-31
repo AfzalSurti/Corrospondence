@@ -1,7 +1,10 @@
 // Page layout, login state and the list of pages (routes).
 import { createContext, useContext, useEffect, useState } from 'react';
-import { Link, Navigate, NavLink, Route, Routes, useNavigate } from 'react-router';
-import { api } from './api.js';
+import { Link, Navigate, NavLink, Route, Routes, useLocation, useMatch, useNavigate } from 'react-router';
+import { api, projectName } from './api.js';
+import { DialogProvider, Icon, Loading, Stone, stoneText } from './components/ui.jsx';
+import { ProjectNav } from './components/ProjectNav.jsx';
+import { ProjectContext, useLoadProject } from './hooks.js';
 import { LoginPage } from './pages/LoginPage.jsx';
 import { ProjectListPage } from './pages/ProjectListPage.jsx';
 import { ProjectFormPage } from './pages/ProjectFormPage.jsx';
@@ -26,12 +29,12 @@ export function App() {
     api('/me').then(setUser).catch(() => setUser(null));
   }, []);
 
-  if (user === undefined) return <p className="center muted">Loading…</p>;
+  if (user === undefined) return <Loading />;
 
   return (
     <AuthContext.Provider value={{ user, setUser }}>
       {user ? (
-        <Layout>
+        <DialogProvider><Layout>
           <Routes>
             <Route path="/" element={<ProjectListPage />} />
             <Route path="/projects/new" element={<ProjectFormPage />} />
@@ -49,7 +52,7 @@ export function App() {
             {user.role === 'admin' && <Route path="/admin/ai-usage" element={<AdminAiUsagePage />} />}
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
-        </Layout>
+        </Layout></DialogProvider>
       ) : (
         <Routes>
           <Route path="*" element={<LoginPage />} />
@@ -62,6 +65,17 @@ export function App() {
 function Layout({ children }) {
   const { user, setUser } = useAuth();
   const navigate = useNavigate();
+  const { pathname } = useLocation();
+  const match = useMatch('/projects/:projectId/*');
+  const projectId = match && match.params.projectId !== 'new' ? match.params.projectId : null;
+  const projectState = useLoadProject(projectId);
+  const [project] = projectState;
+  const [open, setOpen] = useState(false); // side bar on phones
+
+  useEffect(() => {
+    setOpen(false);
+    window.scrollTo(0, 0);
+  }, [pathname]);
 
   async function logout() {
     await api('/logout', { method: 'POST' }).catch(() => {});
@@ -70,21 +84,46 @@ function Layout({ children }) {
   }
 
   return (
-    <>
-      <header className="topbar">
-        <Link to="/" className="brand">AE Correspondence</Link>
-        <nav>
-          <NavLink to="/" end>Projects</NavLink>
-          {user.role === 'admin' && <NavLink to="/admin/users">Users</NavLink>}
-          {user.role === 'admin' && <NavLink to="/admin/activity">Activity</NavLink>}
-          {user.role === 'admin' && <NavLink to="/admin/ai-usage">AI usage</NavLink>}
-        </nav>
-        <div className="who">
-          <NavLink to="/account">{user.name}{user.role === 'admin' ? ' (admin)' : ''}</NavLink>
-          <button className="link" onClick={logout}>Log out</button>
-        </div>
-      </header>
-      <main>{children}</main>
-    </>
+    <ProjectContext.Provider value={projectState}>
+      <div className="shell">
+        <a className="skip" href="#main">Skip to the page</a>
+        <header className="topbar">
+          <button className="icon-button" aria-label={open ? 'Close menu' : 'Open menu'} aria-expanded={open} onClick={() => setOpen(!open)}>
+            <Icon name={open ? 'close' : 'menu'} />
+          </button>
+          <Link to="/" className="brand">AE Correspondence</Link>
+        </header>
+        {open && <div className="scrim" onClick={() => setOpen(false)} />}
+        <aside className={`sidebar ${open ? 'open' : ''}`}>
+          <Link to="/" className="brand">AE Correspondence</Link>
+          <nav aria-label="Main">
+            <NavLink to="/" end><Icon name="folder" />Projects</NavLink>
+          </nav>
+          {projectId && (
+            <div className="side-project">
+              <div className="side-project-name">
+                <Stone text={stoneText(project)} size={34} />
+                <span>{projectName(project) || 'Loading…'}</span>
+              </div>
+              <ProjectNav projectId={projectId} counts={project?.counts} />
+            </div>
+          )}
+          {user.role === 'admin' && (
+            <nav aria-label="Admin" className="side-admin">
+              <span className="side-label">Admin</span>
+              <NavLink to="/admin/users"><Icon name="users" />People</NavLink>
+              <NavLink to="/admin/activity"><Icon name="clock" />Activity</NavLink>
+              <NavLink to="/admin/ai-usage"><Icon name="chart" />AI usage</NavLink>
+            </nav>
+          )}
+          <div className="side-foot">
+            <NavLink to="/account"><Icon name="user" /><span>{user.name}<small>{user.role === 'admin' ? 'Admin' : 'My account'}</small></span></NavLink>
+            <button className="icon-button" onClick={logout} aria-label="Log out" title="Log out"><Icon name="logout" /></button>
+          </div>
+        </aside>
+        {projectId && <div className="phone-nav"><ProjectNav projectId={projectId} counts={project?.counts} /></div>}
+        <main id="main">{children}</main>
+      </div>
+    </ProjectContext.Provider>
   );
 }

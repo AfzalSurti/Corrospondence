@@ -2,10 +2,10 @@
 // approve, issue (gives the letter number) and download in Word.
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
-import { LETTER_STATUS_TEXT, PARTY_TEXT, api, formatDate, formatDateTime, pdfPageLink } from '../api.js';
+import { PARTY_TEXT, api, formatDate, formatDateTime, pdfPageLink, today } from '../api.js';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
-import { ProjectNav } from '../components/ProjectNav.jsx';
-import { useProject, usePoll } from '../hooks.js';
+import { Icon, Loading, Menu, Modal, PageHead, Progress, useDialogs } from '../components/ui.jsx';
+import { useProject, usePoll, useUnsavedWarning } from '../hooks.js';
 
 const FIELDS = ['subject', 'to_party', 'to_name', 'to_address', 'kind_attention', 'signatory_name', 'signatory_designation', 'copy_to', 'letter_date', 'body'];
 
@@ -18,13 +18,13 @@ function toForm(letter) {
 export function LetterPage() {
   const { projectId, letterId } = useParams();
   const navigate = useNavigate();
-  const [project, reloadProject] = useProject(projectId);
+  const { confirm, toast } = useDialogs();
+  const [, reloadProject] = useProject();
   const [letter, setLetter] = useState(null);
   const [form, setForm] = useState(null);
   const [dirty, setDirty] = useState(false);
   const [instructions, setInstructions] = useState('');
   const [issue, setIssue] = useState(null); // { letter_no, letter_date } while the issue box is open
-  const [notice, setNotice] = useState(null);
   const [error, setError] = useState(null);
 
   const load = useCallback(async ({ keepForm = false } = {}) => {
@@ -57,6 +57,7 @@ export function LetterPage() {
     }
   }, drafting, 3000);
 
+  useUnsavedWarning(dirty);
   const set = (k) => (e) => {
     setForm({ ...form, [k]: e.target.value });
     setDirty(true);
@@ -68,7 +69,7 @@ export function LetterPage() {
     setDirty(true);
   };
 
-  async function save() {
+  async function save({ quiet = false } = {}) {
     setError(null);
     try {
       const body = { ...form, references: form.references.map((r) => r.trim()).filter(Boolean) };
@@ -76,7 +77,7 @@ export function LetterPage() {
       setLetter(row);
       setForm(toForm(row));
       setDirty(false);
-      setNotice('Saved');
+      if (!quiet) toast('Saved');
       return row;
     } catch (err) {
       setError(err);
@@ -86,29 +87,40 @@ export function LetterPage() {
 
   async function action(path, body, message) {
     setError(null);
-    setNotice(null);
     try {
-      if (dirty && !(await save())) return;
+      if (dirty && !(await save({ quiet: true }))) return;
       await api(`/projects/${projectId}/letters/${letterId}/${path}`, { method: 'POST', body: body ?? {} });
       await load();
       reloadProject();
-      if (message) setNotice(message);
+      if (message) toast(message);
     } catch (err) {
       setError(err);
     }
   }
 
+  // Approving is still allowed with open points: the engineer decides.
+  async function approve() {
+    const open = letter.warnings.length + (form.body.match(/\[_+\]/g) || []).length;
+    if (open > 0 && !(await confirm({ title: 'Approve with open points?', text: `${open} point${open === 1 ? ' is' : 's are'} still to check in this letter.`, action: 'Approve anyway' }))) return;
+    action('approve', null, 'Approved. You can now issue it.');
+  }
+
+  // The Word file is made from the saved letter, so save first.
+  async function downloadSaved() {
+    if (await save({ quiet: true })) window.location.assign(`/api/projects/${projectId}/letters/${letterId}/word`);
+  }
+
   async function openIssue() {
     try {
       const { letter_no: next } = await api(`/projects/${projectId}/letters/next-number`);
-      setIssue({ letter_no: next, letter_date: form.letter_date || new Date().toISOString().slice(0, 10) });
+      setIssue({ letter_no: next, letter_date: form.letter_date || today() });
     } catch (err) {
       setError(err);
     }
   }
 
   async function remove() {
-    if (!window.confirm('Delete this draft letter?')) return;
+    if (!(await confirm({ title: 'Delete this letter?', text: 'All its versions are deleted. This cannot be undone.', action: 'Delete letter', danger: true }))) return;
     try {
       await api(`/projects/${projectId}/letters/${letterId}`, { method: 'DELETE' });
       navigate(`/projects/${projectId}/letters`);
@@ -126,145 +138,124 @@ export function LetterPage() {
     }
   }
 
-  if (!letter || !form) return error ? <ErrorMessage error={error} /> : <p className="muted">Loading…</p>;
+  if (!letter || !form) return error ? <ErrorMessage error={error} /> : <Loading />;
   const locked = letter.status === 'issued';
   const blanks = (form.body.match(/\[_+\]/g) || []).length;
+  const stage = ['draft', 'approved', 'issued'].indexOf(letter.status);
+  const off = locked || drafting; // an unfinished AI draft would overwrite what is typed
 
   return (
     <>
-      <ProjectNav projectId={projectId} title={project?.name || project?.code} counts={project?.counts} />
-      <div className="page-head">
-        <h1>
-          {letter.letter_no ? `${letter.letter_no} – ` : ''}{letter.subject || 'New letter'}{' '}
-          <span className={`status ${letter.status}`}>{LETTER_STATUS_TEXT[letter.status]}</span>
-        </h1>
-        <div className="actions">
-          <a className="button secondary" href={`/api/projects/${projectId}/letters/${letterId}/word`}>Download Word</a>
-          <Link to={`/projects/${projectId}/letters`}>Back to letters</Link>
-        </div>
-      </div>
+      <PageHead tabTitle={letter.subject || 'New letter'} title={letter.subject || 'New letter'}
+        intro={letter.letter_no && `Letter no. ${letter.letter_no}`}
+        back={{ to: `/projects/${projectId}/letters`, label: 'Letters' }}>
+        <a className="button secondary" href={`/api/projects/${projectId}/letters/${letterId}/word`}
+          onClick={(e) => { if (dirty) { e.preventDefault(); downloadSaved(); } }}><Icon name="download" />Word file</a>
+        {!locked && <Menu items={[letter.status === 'approved' && { label: 'Back to draft', onClick: () => action('reopen') }, { label: 'Delete letter', danger: true, onClick: remove }]} />}
+      </PageHead>
+      <ol className="stages">
+        {['Draft', 'Approved', 'Issued'].map((name, i) => (
+          <li key={name} className={i < stage || locked ? 'done' : i === stage ? 'now' : ''} aria-current={i === stage ? 'step' : undefined}>{name}</li>
+        ))}
+      </ol>
       <ErrorMessage error={error} />
-      {notice && <div className="notice">{notice}</div>}
 
       {drafting && (
         <div className="card">
-          <p><strong>The AI is writing the draft.</strong> This usually takes under a minute.</p>
-          <span className="progress"><progress value={letter.job.progress} max="100" /> {letter.job.message || 'Waiting for the worker…'}</span>
+          <h2 style={{ marginBottom: 10 }}>The AI is writing the draft</h2>
+          <Progress value={letter.job.progress}>{letter.job.message || 'Waiting to start…'} This usually takes under a minute.</Progress>
         </div>
       )}
       {letter.job?.status === 'failed' && letter.status === 'draft' && (
-        <div className="error">The AI draft failed: {letter.job.error}. You can try again below or write the letter by hand.</div>
+        <div className="note bad"><Icon name="alert" /><div>The AI draft failed: {letter.job.error}. Try again, or write the letter by hand.</div></div>
+      )}
+      {locked && (
+        <div className="note"><Icon name="lock" /><div>Issued {formatDateTime(letter.issued_at)}. It cannot be changed any more. The system does not send letters: download the Word file and send it yourself.</div></div>
       )}
 
-      {letter.incoming && (
-        <details className="card">
-          <summary>
-            In reply to: {PARTY_TEXT[letter.incoming.from_party] || ''} letter {letter.incoming.reference_no || ''}{' '}
-            {letter.incoming.letter_date ? `dated ${formatDate(letter.incoming.letter_date)}` : ''} – {letter.incoming.subject}
-          </summary>
-          <div className="clause-text small">{letter.incoming.body}</div>
-          <Link to={`/projects/${projectId}/incoming/${letter.incoming.id}`}>Open incoming letter</Link>
-        </details>
-      )}
-
-      {!locked && (letter.warnings.length > 0 || blanks > 0) && (
-        <section className="card warning-card">
-          <h2>Check before approving</h2>
-          <ul>
-            {blanks > 0 && <li>{blanks} blank{blanks > 1 ? 's' : ''} [____] still to fill in the text.</li>}
-            {letter.warnings.map((w, i) => (
-              <li key={i}>{w} <button className="link small" onClick={() => dismissWarning(i)}>Mark as checked</button></li>
-            ))}
-          </ul>
-        </section>
-      )}
-
-      <div className="letter-layout">
-        <section className="card stack letter-form">
-          <div className="grid">
-            <label>To
-              <select value={form.to_party} onChange={set('to_party')} disabled={locked}>
-                <option value="">—</option>
-                {Object.entries(PARTY_TEXT).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-              </select>
+      <div className="split">
+        <div>
+          <section className="card sheet stack">
+            <div className="grid">
+              <label>To
+                <select value={form.to_party} onChange={set('to_party')} disabled={off}>
+                  <option value="">Choose</option>
+                  {Object.entries(PARTY_TEXT).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+                </select>
+              </label>
+              <label>Letter date<input type="date" value={form.letter_date} onChange={set('letter_date')} disabled={off} /></label>
+            </div>
+            <div className="grid">
+              <label>Addressee<input value={form.to_name} onChange={set('to_name')} disabled={off} /></label>
+              <label>Kind attention<input value={form.kind_attention} onChange={set('kind_attention')} disabled={off} /></label>
+            </div>
+            <label>Address<textarea rows="2" value={form.to_address} onChange={set('to_address')} disabled={off} /></label>
+            <label>Subject<input value={form.subject} onChange={set('subject')} disabled={off} /></label>
+            <fieldset className="refs">
+              <legend>References</legend>
+              {form.references.map((r, i) => (
+                <div key={i} className="ref-row">
+                  <span>{i + 1}.</span>
+                  <input aria-label={`Reference ${i + 1}`} value={r} onChange={(e) => setRef(i, e.target.value)} disabled={off} />
+                  {!off && <button className="icon-button" aria-label={`Remove reference ${i + 1}`} title="Remove" onClick={() => { setForm({ ...form, references: form.references.filter((_, j) => j !== i) }); setDirty(true); }}><Icon name="close" size={18} /></button>}
+                </div>
+              ))}
+              {form.references.length === 0 && off && <span className="muted">None</span>}
+              {!off && <button className="link" onClick={() => setForm({ ...form, references: [...form.references, ''] })}>Add a reference</button>}
+            </fieldset>
+            <label>Letter text
+              <textarea className="letter-body" value={form.body} onChange={set('body')} disabled={off} />
+              {!locked && <span className="hint">Leave an empty line between paragraphs.</span>}
             </label>
-            <label>Letter date<input type="date" value={form.letter_date} onChange={set('letter_date')} disabled={locked} /></label>
-          </div>
-          <label>Addressee name<input value={form.to_name} onChange={set('to_name')} disabled={locked} /></label>
-          <label>Address<textarea rows="3" value={form.to_address} onChange={set('to_address')} disabled={locked} /></label>
-          <label>Kind attention<input value={form.kind_attention} onChange={set('kind_attention')} disabled={locked} /></label>
-          <label>Subject<input value={form.subject} onChange={set('subject')} disabled={locked} /></label>
-          <fieldset className="plain">
-            <legend>References</legend>
-            {form.references.map((r, i) => (
-              <div key={i} className="ref-row">
-                <span>{i + 1}.</span>
-                <input value={r} onChange={(e) => setRef(i, e.target.value)} disabled={locked} />
-                {!locked && <button className="link danger" onClick={() => { setForm({ ...form, references: form.references.filter((_, j) => j !== i) }); setDirty(true); }}>Remove</button>}
-              </div>
-            ))}
-            {!locked && <button className="link" onClick={() => setForm({ ...form, references: [...form.references, ''] })}>+ Add reference</button>}
-          </fieldset>
-          <label>Letter text (paragraphs separated by an empty line)
-            <textarea className="letter-body" rows="22" value={form.body} onChange={set('body')} disabled={locked} />
-          </label>
-          <div className="grid">
-            <label>Signed by<input value={form.signatory_name} onChange={set('signatory_name')} disabled={locked} /></label>
-            <label>Designation<input value={form.signatory_designation} onChange={set('signatory_designation')} disabled={locked} /></label>
-          </div>
-          <label>Copy to (one per line)<textarea rows="3" value={form.copy_to} onChange={set('copy_to')} disabled={locked} /></label>
+            <div className="grid">
+              <label>Signed by<input value={form.signatory_name} onChange={set('signatory_name')} disabled={off} /></label>
+              <label>Designation<input value={form.signatory_designation} onChange={set('signatory_designation')} disabled={off} /></label>
+            </div>
+            <label>Copy to (one per line)<textarea rows="2" value={form.copy_to} onChange={set('copy_to')} disabled={off} /></label>
+          </section>
 
           {!locked && (
-            <div className="actions">
-              <button onClick={save} disabled={!dirty}>Save</button>
-              {letter.status === 'draft' && <button onClick={() => action('approve', null, 'Approved. It can now be issued.')}>Approve</button>}
-              {letter.status === 'approved' && <button onClick={openIssue}>Issue…</button>}
-              {letter.status === 'approved' && <button className="secondary" onClick={() => action('reopen')}>Back to draft</button>}
-              {letter.status !== 'issued' && <button className="danger" onClick={remove}>Delete</button>}
-              {dirty && <span className="muted small">Unsaved changes</span>}
+            <div className="save-bar">
+              <button className="secondary" onClick={() => save()} disabled={!dirty || drafting}>Save</button>
+              <span className="muted">{dirty ? 'Unsaved changes' : 'Saved'}</span>
+              {letter.status === 'draft' && <button className="push" disabled={drafting} onClick={approve}><Icon name="check" size={18} />Approve</button>}
+              {letter.status === 'approved' && <button className="push" onClick={openIssue}>Issue letter</button>}
             </div>
           )}
-          {letter.status === 'issued' && (
-            <p className="muted">Issued {formatDateTime(letter.issued_at)}. An issued letter cannot be changed. The system never sends letters: send the Word file yourself.</p>
-          )}
-          {issue && (
-            <div className="issue-box">
-              <h3>Issue this letter</h3>
-              <p className="muted small">Issuing gives the letter its number and date and puts it in the register. It does not send it.</p>
-              <div className="grid">
-                <label>Letter number<input value={issue.letter_no} onChange={(e) => setIssue({ ...issue, letter_no: e.target.value })} /></label>
-                <label>Date<input type="date" value={issue.letter_date} onChange={(e) => setIssue({ ...issue, letter_date: e.target.value })} /></label>
-              </div>
-              <div className="actions">
-                <button onClick={async () => { await action('issue', issue, 'Issued and added to the register.'); setIssue(null); }}>Issue</button>
-                <button className="secondary" onClick={() => setIssue(null)}>Cancel</button>
-              </div>
-            </div>
-          )}
-        </section>
+        </div>
 
-        <aside className="letter-side">
-          {letter.status === 'draft' && (
-            <section className="card stack">
-              <h3>AI draft</h3>
-              <textarea rows="4" placeholder="Instructions for a new draft (optional)" value={instructions} onChange={(e) => setInstructions(e.target.value)} />
-              <button disabled={drafting} onClick={() => action('redraft', { instructions: instructions || null }, 'A new draft is being written.')}>
-                {letter.version_no ? 'Write a new draft' : 'Write the draft'}
-              </button>
-              <p className="muted small">A new draft becomes a new version; your earlier versions are kept.</p>
+        <aside className="side">
+          {!locked && !drafting && (letter.warnings.length > 0 || blanks > 0) && (
+            <section className="card">
+              <h2>Check before approving</h2>
+              <ul className="plain-list">
+                {blanks > 0 && <li>Fill in {blanks} blank{blanks > 1 ? 's' : ''} marked [____] in the text.</li>}
+                {letter.warnings.map((w, i) => (
+                  <li key={i}>{w}<br /><button className="link small" onClick={() => dismissWarning(i)}>Mark as checked</button></li>
+                ))}
+              </ul>
+            </section>
+          )}
+          {letter.incoming && (
+            <section className="card">
+              <h2>In reply to</h2>
+              <Link to={`/projects/${projectId}/incoming/${letter.incoming.id}`}>{letter.incoming.subject || 'Received letter'}</Link>
+              <div className="muted small" style={{ marginBottom: 10 }}>{[PARTY_TEXT[letter.incoming.from_party], letter.incoming.reference_no, formatDate(letter.incoming.letter_date)].filter(Boolean).join(' · ')}</div>
+              {letter.incoming.body && <details><summary>Read it here</summary><div className="clause-text">{letter.incoming.body}</div></details>}
             </section>
           )}
           {letter.clauses.length > 0 && (
             <section className="card">
-              <h3>Clauses used</h3>
-              <ul className="clause-checks">
+              <h2>Clauses used</h2>
+              <ul className="plain-list">
                 {letter.clauses.map((c) => (
-                  <li key={c.id} className={c.quote_matches === false ? 'bad' : c.quote_matches ? 'good' : ''}>
-                    <Link to={`/projects/${projectId}/clauses?agreement_type=${letter.agreement_type || 'client_contractor'}&clause_no=${c.clause_no}`}>Clause {c.clause_no ?? '?'}</Link>
-                    {c.page_from && c.document_id && <> · <a href={pdfPageLink(projectId, c.document_id, c.page_from)} target="_blank" rel="noreferrer">p. {c.page_from}</a></>}
+                  <li key={c.id}>
+                    <Link to={`/projects/${projectId}/clauses?agreement_type=${letter.agreement_type || 'client_contractor'}&clause_no=${encodeURIComponent(c.clause_no ?? '')}`}>Clause {c.clause_no ?? '?'}</Link>
+                    {c.page_from && c.document_id && <> · <a href={pdfPageLink(projectId, c.document_id, c.page_from)} target="_blank" rel="noreferrer">Page {c.page_from}</a></>}
                     {c.quoted_text && (
-                      <div className="small">
-                        {c.quote_matches ? '✓ Quote matches: ' : '✗ Quote not found: '}“{c.quoted_text}”
+                      <div className={`quote ${c.quote_matches ? 'good' : 'bad'}`}>
+                        <Icon name={c.quote_matches ? 'check' : 'alert'} size={18} />
+                        <span><strong>{c.quote_matches ? 'Quote matches' : 'Quote not found in the clause'}</strong><br />“{c.quoted_text}”</span>
                       </div>
                     )}
                   </li>
@@ -272,20 +263,40 @@ export function LetterPage() {
               </ul>
             </section>
           )}
-          <section className="card">
-            <h3>Versions</h3>
-            <ul className="versions">
-              {letter.versions.map((v) => (
-                <li key={v.id}>
-                  <strong>v{v.version_no}</strong> {v.made_by_ai ? 'AI draft' : `edited by ${v.created_by_name || '—'}`}
-                  <div className="muted small">{formatDateTime(v.created_at)}</div>
-                </li>
-              ))}
-              {letter.versions.length === 0 && <li className="muted">None yet</li>}
-            </ul>
-          </section>
+          {letter.status === 'draft' && !drafting && (
+            <section className="card stack">
+              <h2 style={{ margin: 0 }}>{letter.version_no ? 'Ask for a new draft' : 'Draft with AI'}</h2>
+              <textarea aria-label="Instructions for the draft" rows="3" placeholder="What should change? (optional)" value={instructions} onChange={(e) => setInstructions(e.target.value)} />
+              <button className="secondary" onClick={() => action('redraft', { instructions: instructions || null }, 'A new draft is being written')}><Icon name="spark" />Write {letter.version_no ? 'a new' : 'the'} draft</button>
+              <p className="hint">The current text is kept as an earlier version.</p>
+            </section>
+          )}
+          {letter.versions.length > 0 && (
+            <section className="card">
+              <h2>Versions</h2>
+              <ul className="plain-list">
+                {letter.versions.map((v) => (
+                  <li key={v.id}><strong>Version {v.version_no}</strong>, {v.made_by_ai ? 'AI draft' : `edited by ${v.created_by_name || 'someone'}`}<div className="muted small">{formatDateTime(v.created_at)}</div></li>
+                ))}
+              </ul>
+            </section>
+          )}
         </aside>
       </div>
+
+      {issue && (
+        <Modal title="Issue this letter" onClose={() => setIssue(null)}>
+          <form className="stack" onSubmit={async (e) => { e.preventDefault(); const values = issue; setIssue(null); await action('issue', values, 'Issued and added to the register'); }}>
+            <p>The letter gets its number and date and goes into the register. After that it cannot be changed. It is not sent.</p>
+            <label>Letter number<input value={issue.letter_no} onChange={(e) => setIssue({ ...issue, letter_no: e.target.value })} required /></label>
+            <label>Date<input type="date" value={issue.letter_date} onChange={(e) => setIssue({ ...issue, letter_date: e.target.value })} required /></label>
+            <div className="actions end">
+              <button type="button" className="secondary" onClick={() => setIssue(null)}>Cancel</button>
+              <button type="submit">Issue letter</button>
+            </div>
+          </form>
+        </Modal>
+      )}
     </>
   );
 }

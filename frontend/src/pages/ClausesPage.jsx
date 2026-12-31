@@ -1,10 +1,10 @@
 // Clauses of the project's agreements: look up the clause in force by number (with its
 // history and pages), search by words, and correct what the reading got wrong.
-import { useCallback, useEffect, useState } from 'react';
-import { useParams, useSearchParams } from 'react-router';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link, useParams, useSearchParams } from 'react-router';
 import { AGREEMENT_TYPES, CHANGE_TEXT, SOURCE_TEXT, api, formatDate, pdfPageLink } from '../api.js';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
-import { ProjectNav } from '../components/ProjectNav.jsx';
+import { Empty, Icon, Loading, Modal, PageHead, useDialogs } from '../components/ui.jsx';
 import { useProject } from '../hooks.js';
 
 // Shows «highlighted» words from the search as <mark>.
@@ -15,15 +15,16 @@ export function Snippet({ text }) {
 
 function PageLink({ projectId, documentId, from, to }) {
   if (!from) return null;
-  const label = to && to !== from ? `pp. ${from}–${to}` : `p. ${from}`;
-  return documentId ? <a href={pdfPageLink(projectId, documentId, from)} target="_blank" rel="noreferrer">{label}</a> : <span>{label}</span>;
+  const label = to && to !== from ? `Pages ${from}–${to}` : `Page ${from}`;
+  return documentId ? <a className="nowrap" href={pdfPageLink(projectId, documentId, from)} target="_blank" rel="noreferrer">{label}</a> : <span className="nowrap">{label}</span>;
 }
 
-const STEP_TEXT = { base: 'Part I text', only_source: 'Only text found', ...CHANGE_TEXT };
+const STEP_TEXT = { base: 'Original text', only_source: 'Only text found', replace: 'Replaced', add_to: 'Added to', delete: 'Deleted', new: 'New clause' };
+const dated = (row) => `${SOURCE_TEXT[row.source]}${row.source_date ? `, ${formatDate(row.source_date)}` : ''}`;
 
 export function ClausesPage() {
   const { projectId } = useParams();
-  const [project, reloadProject] = useProject(projectId);
+  const [, reloadProject] = useProject();
   const [params, setParams] = useSearchParams();
   const [agreementType, setAgreementType] = useState(params.get('agreement_type') || 'client_contractor');
   const [number, setNumber] = useState(params.get('clause_no') || '');
@@ -35,29 +36,36 @@ export function ClausesPage() {
   const [error, setError] = useState(null);
   const [open, setOpen] = useState(null); // clause being viewed / corrected
   const documentId = params.get('document_id');
+  const listCall = useRef(0);
+  const lookupCall = useRef(0);
 
   const lookup = useCallback(async (type, no) => {
+    const call = ++lookupCall.current;
     setLookupError(null);
     setInForce(null);
     if (!no) return;
     try {
-      setInForce(await api(`/projects/${projectId}/clauses/in-force?agreement_type=${type}&clause_no=${encodeURIComponent(no)}`));
+      const result = await api(`/projects/${projectId}/clauses/in-force?agreement_type=${type}&clause_no=${encodeURIComponent(no)}`);
+      if (call === lookupCall.current) setInForce(result);
     } catch (err) {
-      setLookupError(err);
+      if (call === lookupCall.current) setLookupError(err);
     }
   }, [projectId]);
 
   const loadList = useCallback(async () => {
+    const call = ++listCall.current; // an older, slower answer must not replace a newer one
     const q = new URLSearchParams();
-    if (search) q.set('search', search);
+    if (search.trim()) q.set('search', search.trim());
     if (source) q.set('source', source);
     if (documentId) q.set('document_id', documentId);
     if (agreementType) q.set('agreement_type', agreementType);
     try {
-      setList(await api(`/projects/${projectId}/clauses?${q}`));
+      const result = await api(`/projects/${projectId}/clauses?${q}`);
+      if (call !== listCall.current) return;
+      setList(result);
       setError(null);
     } catch (err) {
-      setError(err);
+      if (call === listCall.current) setError(err);
     }
   }, [projectId, search, source, documentId, agreementType]);
 
@@ -65,81 +73,94 @@ export function ClausesPage() {
     if (number) lookup(agreementType, number);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  // The list follows the search box and filters, shortly after typing stops.
   useEffect(() => {
-    loadList();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [documentId]);
+    const id = setTimeout(loadList, 300);
+    return () => clearTimeout(id);
+  }, [loadList]);
 
-  function submitLookup(e) {
-    e.preventDefault();
+  function showInForce(type, no) {
+    setNumber(no);
+    setAgreementType(type);
     const next = new URLSearchParams(params);
-    next.set('clause_no', number);
-    next.set('agreement_type', agreementType);
+    next.set('clause_no', no);
+    next.set('agreement_type', type);
     setParams(next, { replace: true });
-    lookup(agreementType, number.trim());
+    lookup(type, no);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
-  function submitSearch(e) {
-    e.preventDefault();
-    loadList();
+  function changeAgreement(type) {
+    setAgreementType(type);
+    setInForce(null);
+    setLookupError(null);
   }
 
   return (
     <>
-      <ProjectNav projectId={projectId} title={project?.name || project?.code} counts={project?.counts} />
-      <h1>Clauses</h1>
+      <PageHead title="Clauses">
+        <button className="secondary" onClick={() => setOpen({ new: true, agreement_type: agreementType })}><Icon name="plus" />Add a clause</button>
+      </PageHead>
 
-      <section className="card">
+      <section className="card lookup">
         <h2>Which clause applies?</h2>
-        <form className="toolbar" onSubmit={submitLookup}>
-          <select value={agreementType} onChange={(e) => setAgreementType(e.target.value)}>
-            {Object.entries(AGREEMENT_TYPES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-          </select>
-          <input placeholder="Clause number, e.g. 14.1" value={number} onChange={(e) => setNumber(e.target.value)} />
-          <button type="submit" disabled={!number.trim()}>Show clause in force</button>
+        <form onSubmit={(e) => { e.preventDefault(); showInForce(agreementType, number.trim()); }}>
+          <label>Agreement
+            <select value={agreementType} onChange={(e) => changeAgreement(e.target.value)}>
+              {Object.entries(AGREEMENT_TYPES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+            </select>
+          </label>
+          <label>Clause number
+            <input placeholder="e.g. 14.1" value={number} onChange={(e) => setNumber(e.target.value)} />
+          </label>
+          <button type="submit" disabled={!number.trim()}>Show clause</button>
         </form>
         <ErrorMessage error={lookupError} />
-        {inForce && <InForce projectId={projectId} result={inForce} onOpen={setOpen} />}
       </section>
+      {inForce && <InForce projectId={projectId} result={inForce} onOpen={setOpen} />}
 
-      <section className="card">
-        <h2>All clauses</h2>
-        <form className="toolbar" onSubmit={submitSearch}>
-          <input className="grow" placeholder="Search words, e.g. extension of time" value={search} onChange={(e) => setSearch(e.target.value)} />
-          <select value={source} onChange={(e) => setSource(e.target.value)}>
+      <section className="card flush">
+        <div className="card-head">
+          <h2>All clauses</h2>
+          {list && <span className="muted">{list.total > list.clauses.length ? `First ${list.clauses.length} of ${list.total}` : `${list.total} clause${list.total === 1 ? '' : 's'}`}</span>}
+        </div>
+        <div className="toolbar">
+          <div className="search">
+            <Icon name="search" />
+            <input type="search" aria-label="Search the clauses" placeholder="Search words, e.g. extension of time" value={search} onChange={(e) => setSearch(e.target.value)} />
+          </div>
+          <select aria-label="Part of the agreement" value={source} onChange={(e) => setSource(e.target.value)}>
             <option value="">All parts</option>
             {Object.entries(SOURCE_TEXT).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
           </select>
-          <button type="submit">Search</button>
-          {documentId && <button type="button" className="secondary" onClick={() => { const next = new URLSearchParams(params); next.delete('document_id'); setParams(next); }}>Show all files</button>}
-          <button type="button" className="secondary" onClick={() => setOpen({ new: true, agreement_type: agreementType })}>Add a clause</button>
-        </form>
+          {documentId && <button type="button" className="secondary" onClick={() => { const next = new URLSearchParams(params); next.delete('document_id'); setParams(next); }}>Only one file shown: show all</button>}
+        </div>
         <ErrorMessage error={error} />
-        {list && <p className="muted">{list.total} clauses{list.total > list.clauses.length ? ` (first ${list.clauses.length} shown)` : ''}</p>}
+        {!list && !error && <Loading />}
         {list?.clauses.length > 0 && (
-          <table>
-            <thead><tr><th>No.</th><th>Part</th><th>Title and text</th><th>Pages</th><th></th></tr></thead>
+          <table className="clauses">
+            <thead><tr><th>Clause</th><th>Title and text</th><th>Part</th><th>PDF</th><th></th></tr></thead>
             <tbody>
               {list.clauses.map((c) => (
                 <tr key={c.id}>
-                  <td className="nowrap">
-                    {c.clause_no ? (
-                      <button className="link" onClick={() => { setNumber(c.clause_no); setAgreementType(c.agreement_type); lookup(c.agreement_type, c.clause_no); window.scrollTo({ top: 0, behavior: 'smooth' }); }}>
-                        {c.clause_no}
-                      </button>
-                    ) : '—'}
-                    {c.pending_changes > 0 && <span className="badge warn" title="Suggested changes not yet confirmed">!</span>}
+                  <td data-l="Clause" className="nowrap">
+                    <span>
+                      {c.clause_no ? <button className="link" title="Show the clause in force" onClick={() => showInForce(c.agreement_type, c.clause_no)}><strong>{c.clause_no}</strong></button> : '—'}
+                      {c.pending_changes > 0 && <><br /><Link to={`/projects/${projectId}/changes`} className="status wait">Change to check</Link></>}
+                    </span>
                   </td>
-                  <td className="nowrap">{SOURCE_TEXT[c.source]}{c.source_date ? ` (${formatDate(c.source_date)})` : ''}{c.found_by === 'manual' ? ' ✎' : ''}</td>
-                  <td>{c.title && <strong>{c.title}. </strong>}<span className="muted"><Snippet text={c.snippet} /></span></td>
-                  <td className="nowrap"><PageLink projectId={projectId} documentId={c.document_id} from={c.page_from} to={c.page_to} /></td>
-                  <td><button className="link" onClick={() => setOpen({ id: c.id })}>Open</button></td>
+                  <td className="main">{c.title && <strong>{c.title}</strong>}<div className="muted"><Snippet text={c.snippet} /></div></td>
+                  <td data-l="Part" className="small">{dated(c)}{c.found_by === 'manual' ? ' (corrected by hand)' : ''}</td>
+                  <td data-l="PDF" className="small"><PageLink projectId={projectId} documentId={c.document_id} from={c.page_from} to={c.page_to} /></td>
+                  <td className="act"><button className="icon-button" aria-label={`Open or correct clause ${c.clause_no ?? ''}`} title="Open or correct" onClick={() => setOpen({ id: c.id })}><Icon name="pen" size={18} /></button></td>
                 </tr>
               ))}
             </tbody>
           </table>
         )}
-        {list?.total === 0 && <p className="muted">No clauses found. Clauses appear after an agreement file has been read.</p>}
+        {list?.total === 0 && (search || source || documentId
+          ? <Empty icon="search" title="No clause matches">Try other words or choose “All parts”.</Empty>
+          : <Empty icon="book" title="No clauses yet" action={<Link className="button" to={`/projects/${projectId}`}>Go to agreement files</Link>}>Clauses appear here after this agreement has been uploaded and read.</Empty>)}
       </section>
 
       {open && (
@@ -147,7 +168,7 @@ export function ClausesPage() {
           projectId={projectId}
           target={open}
           onClose={() => setOpen(null)}
-          onSaved={() => { setOpen(null); loadList(); reloadProject(); if (number) lookup(agreementType, number); }}
+          onSaved={() => { setOpen(null); loadList(); reloadProject(); if (inForce) lookup(agreementType, inForce.clause_no); }}
         />
       )}
     </>
@@ -155,64 +176,73 @@ export function ClausesPage() {
 }
 
 function InForce({ projectId, result, onOpen }) {
+  const pending = result.pending.length;
+  const step = (h) => (
+    <>
+      <strong>{STEP_TEXT[h.step] ?? h.step}</strong>: {dated(h)}{' · '}
+      <PageLink projectId={projectId} documentId={h.document_id} from={h.page_from} to={h.page_to} />
+    </>
+  );
   return (
-    <div className="in-force">
-      <h3>
-        Clause {result.clause_no}{result.title ? ` – ${result.title}` : ''}
-      </h3>
-      {result.pending.length > 0 && (
-        <div className="warning">
-          {result.pending.length} suggested change{result.pending.length > 1 ? 's' : ''} to this clause {result.pending.length > 1 ? 'have' : 'has'} not been confirmed.
-          The text below does not include {result.pending.length > 1 ? 'them' : 'it'} yet. Check them on the Clause changes tab.
+    <section className="card in-force" aria-live="polite">
+      <div className="card-head" style={{ marginBottom: 0 }}>
+        <h2>Clause {result.clause_no}{result.title ? `: ${result.title}` : ''}</h2>
+        {!result.deleted && result.text && !pending && !result.conflict && <span className="status good">In force</span>}
+      </div>
+      {pending > 0 && (
+        <div className="note warn" style={{ margin: '14px 0 0' }}>
+          <Icon name="alert" />
+          <div>
+            {pending === 1 ? 'One suggested change to this clause is' : `${pending} suggested changes to this clause are`} not confirmed, so the text below does not include {pending === 1 ? 'it' : 'them'}.{' '}
+            <Link to={`/projects/${projectId}/changes`}>Check clause changes</Link>
+          </div>
         </div>
       )}
-      {result.conflict && <div className="warning">Several clauses have this number and no change links them. Compare them below; the software does not decide.</div>}
-      {result.deleted ? (
-        <p className="deleted">This clause has been deleted.</p>
-      ) : result.text ? (
-        <div className="clause-text">{result.text}</div>
-      ) : null}
+      {result.conflict && <div className="note warn" style={{ margin: '14px 0 0' }}><Icon name="alert" /><div>Several clauses have this number and no change links them. Compare them below; the software does not decide.</div></div>}
+      {result.deleted ? <p className="deleted">This clause has been deleted.</p> : result.text ? <div className="clause-text">{result.text}</div> : null}
 
-      <h4>History</h4>
-      <ol className="history">
-        {result.history.map((h, i) => (
-          <li key={i}>
-            <strong>{STEP_TEXT[h.step] ?? h.step}</strong> – {SOURCE_TEXT[h.source]}{h.source_date ? ` dated ${formatDate(h.source_date)}` : ''},{' '}
-            <PageLink projectId={projectId} documentId={h.document_id} from={h.page_from} to={h.page_to} />
-            {h.found_by === 'ai' && <span className="muted"> (found by AI)</span>}
-            {' '}<button className="link" onClick={() => onOpen({ id: h.clause_id })}>Open</button>
-          </li>
-        ))}
-        {result.pending.map((h) => (
-          <li key={`p${h.change_id}`} className="pending">
-            <strong>Not confirmed: {CHANGE_TEXT[h.step]}</strong> – {SOURCE_TEXT[h.source]}{h.source_date ? ` dated ${formatDate(h.source_date)}` : ''},{' '}
-            <PageLink projectId={projectId} documentId={h.document_id} from={h.page_from} to={h.page_to} />
-            {h.evidence && <span className="muted"> – “{h.evidence}”</span>}
-          </li>
-        ))}
-      </ol>
-      {result.others.length > 0 && (
+      {result.history.length + pending > 0 && (
         <>
-          <h4>Other clauses with the same number</h4>
-          <p className="muted small">Shown for comparison. The contract's own order of priority (Clause 5.2: Agreement, LOA, Tender, Part II, Part I, others) is guidance; the software does not decide legal conflicts.</p>
-          <ul className="history">
-            {result.others.map((o) => (
-              <li key={o.clause_id}>
-                {SOURCE_TEXT[o.source]}, <PageLink projectId={projectId} documentId={o.document_id} from={o.page_from} to={o.page_to} />:{' '}
-                <span className="muted">{o.text.slice(0, 200)}{o.text.length > 200 ? '…' : ''}</span>{' '}
-                <button className="link" onClick={() => onOpen({ id: o.clause_id })}>Open</button>
+          <h3>How this text came about</h3>
+          <ol className="timeline">
+            {result.history.map((h, i) => (
+              <li key={i}>
+                {step(h)}{h.found_by === 'ai' && <span className="muted"> (found by AI)</span>}{' · '}
+                <button className="link" onClick={() => onOpen({ id: h.clause_id })}>Open</button>
               </li>
             ))}
-          </ul>
+            {result.pending.map((h) => (
+              <li key={`p${h.change_id}`} className="pending">
+                <span className="status wait">Not confirmed</span> {step(h)}
+                {h.evidence && <div className="muted small">“{h.evidence}”</div>}
+              </li>
+            ))}
+          </ol>
         </>
       )}
-    </div>
+      {result.others.length > 0 && (
+        <details open={result.conflict}>
+          <summary>{result.others.length} other clause{result.others.length === 1 ? '' : 's'} with this number</summary>
+          <p className="muted small prose">For comparison only. The contract's own order of priority (Clause 5.2: Agreement, LOA, Tender, Part II, Part I, others) is guidance; the software does not decide legal conflicts.</p>
+          <div className="others">
+            {result.others.map((o) => (
+              <div key={o.clause_id}>
+                <strong>{dated(o)}</strong>{' · '}<PageLink projectId={projectId} documentId={o.document_id} from={o.page_from} to={o.page_to} />{' · '}
+                <button className="link" onClick={() => onOpen({ id: o.clause_id })}>Open</button>
+                <div className="muted">{o.text.slice(0, 200)}{o.text.length > 200 ? '…' : ''}</div>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+    </section>
   );
 }
 
 const EMPTY = { source: 'part_1', clause_no: '', title: '', text: '', source_date: '', page_from: '', page_to: '' };
 
 function ClauseEditor({ projectId, target, onClose, onSaved }) {
+  const { confirm } = useDialogs();
   const [clause, setClause] = useState(target.new ? { ...EMPTY, agreement_type: target.agreement_type } : null);
   const [form, setForm] = useState(target.new ? { ...EMPTY } : null);
   const [error, setError] = useState(null);
@@ -249,7 +279,7 @@ function ClauseEditor({ projectId, target, onClose, onSaved }) {
   }
 
   async function remove() {
-    if (!window.confirm('Delete this clause? Changes that come from it are deleted too.')) return;
+    if (!(await confirm({ title: 'Delete this clause?', text: 'Changes that come from it are deleted too.', action: 'Delete clause', danger: true }))) return;
     try {
       await api(`/projects/${projectId}/clauses/${clause.id}`, { method: 'DELETE' });
       onSaved();
@@ -259,53 +289,48 @@ function ClauseEditor({ projectId, target, onClose, onSaved }) {
   }
 
   return (
-    <div className="modal-back" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
-        <div className="page-head">
-          <h2>{target.new ? 'Add a clause' : `Clause ${clause?.clause_no ?? ''}`}</h2>
-          <button className="link" onClick={onClose}>Close</button>
-        </div>
-        <ErrorMessage error={error} />
-        {clause && !target.new && (
-          <p className="muted small">
-            {clause.file_name}{clause.volume_no ? ` (Vol. ${clause.volume_no})` : ''} ·{' '}
-            <PageLink projectId={projectId} documentId={clause.document_id} from={clause.page_from} to={clause.page_to} /> ·{' '}
-            {clause.found_by === 'manual' ? 'corrected by hand' : clause.found_by === 'ai' ? 'found by AI' : 'found by the numbering rules'}
-          </p>
-        )}
-        {form && (
-          <form onSubmit={save} className="stack">
-            <div className="grid">
-              <label>Part
-                <select value={form.source} onChange={set('source')}>
-                  {Object.entries(SOURCE_TEXT).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-                </select>
-              </label>
-              <label>Clause number<input value={form.clause_no} onChange={set('clause_no')} placeholder="e.g. 14.1" /></label>
-              <label>Date of this part (corrigenda)<input type="date" value={form.source_date} onChange={set('source_date')} /></label>
-              <label>Page from<input type="number" min="1" value={form.page_from} onChange={set('page_from')} /></label>
-              <label>Page to<input type="number" min="1" value={form.page_to} onChange={set('page_to')} /></label>
+    <Modal wide title={target.new ? 'Add a clause' : `Clause ${clause?.clause_no ?? ''}`} onClose={onClose}>
+      {!form && !error && <Loading />}
+      {clause && !target.new && (
+        <p className="meta" style={{ margin: '0 0 16px' }}>
+          <span>{clause.file_name}{clause.volume_no ? ` (volume ${clause.volume_no})` : ''}</span>
+          <PageLink projectId={projectId} documentId={clause.document_id} from={clause.page_from} to={clause.page_to} />
+          <span>{clause.found_by === 'manual' ? 'Corrected by hand' : clause.found_by === 'ai' ? 'Found by AI' : 'Found by the numbering rules'}</span>
+        </p>
+      )}
+      {form && (
+        <form onSubmit={save} className="stack">
+          <div className="grid">
+            <label>Clause number<input value={form.clause_no} onChange={set('clause_no')} placeholder="e.g. 14.1" /></label>
+            <label>Part
+              <select value={form.source} onChange={set('source')}>
+                {Object.entries(SOURCE_TEXT).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+              </select>
+            </label>
+            {(form.source === 'corrigendum' || form.source_date) && <label>Date of the corrigendum<input type="date" value={form.source_date} onChange={set('source_date')} /></label>}
+          </div>
+          <label>Title<input value={form.title} onChange={set('title')} /></label>
+          <label>Text<textarea rows="12" value={form.text} onChange={set('text')} /></label>
+          <div className="grid">
+            <label>From PDF page<input type="number" min="1" value={form.page_from} onChange={set('page_from')} /></label>
+            <label>To PDF page<input type="number" min="1" value={form.page_to} onChange={set('page_to')} /></label>
+          </div>
+          {clause?.changes?.length > 0 && (
+            <div>
+              <h4>Changes linked to this clause</h4>
+              <ul>{clause.changes.map((c) => <li key={c.id}>{CHANGE_TEXT[c.change_type]} clause {c.target_clause_no} ({c.status === 'suggested' ? 'to check' : c.status})</li>)}</ul>
             </div>
-            <label>Title<input value={form.title} onChange={set('title')} /></label>
-            <label>Text<textarea rows="14" value={form.text} onChange={set('text')} /></label>
-            <p className="muted small">Saving marks the clause as corrected by hand. Reading the file again keeps it.</p>
-            <div className="actions">
-              <button type="submit">Save</button>
-              {!target.new && <button type="button" className="danger" onClick={remove}>Delete clause</button>}
-            </div>
-          </form>
-        )}
-        {clause?.changes?.length > 0 && (
-          <>
-            <h4>Changes linked to this clause</h4>
-            <ul>
-              {clause.changes.map((c) => (
-                <li key={c.id}>{CHANGE_TEXT[c.change_type]} clause {c.target_clause_no} – {c.status}</li>
-              ))}
-            </ul>
-          </>
-        )}
-      </div>
-    </div>
+          )}
+          <ErrorMessage error={error} />
+          <div className="actions">
+            <button type="submit">{target.new ? 'Add clause' : 'Save correction'}</button>
+            <button type="button" className="secondary" onClick={onClose}>Cancel</button>
+            {!target.new && <button type="button" className="danger-outline push" onClick={remove}>Delete clause</button>}
+          </div>
+          {!target.new && <p className="hint">Your correction is kept even if the file is read again.</p>}
+        </form>
+      )}
+      {!form && <ErrorMessage error={error} />}
+    </Modal>
   );
 }
