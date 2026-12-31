@@ -1,4 +1,5 @@
 // End-to-end tests of the phase 1 API against a real (temporary) PostgreSQL.
+import crypto from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -198,7 +199,7 @@ describe('admin user management', () => {
 
 describe('agreement upload', () => {
   let projectId;
-  // A small but valid-looking PDF, sent in 3 parts to test the part logic.
+  // A small but valid-looking PDF, sent in 3 parts of 8 KB to test the part logic.
   const pdf = Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.alloc(20 * 1024, 65), Buffer.from('\n%%EOF\n')]);
 
   before(async () => {
@@ -210,7 +211,7 @@ describe('agreement upload', () => {
       .send({ agreement_type: 'client_contractor', volume_no: 1, file_name: name, size_bytes: file.length });
     assert.equal(start.status, 201, JSON.stringify(start.body));
     const id = start.body.upload_id;
-    const part = Math.ceil(file.length / 3);
+    const part = start.body.chunk_bytes;
     for (let offset = 0; offset < file.length; offset += part) {
       const res = await agent.put(`/api/projects/${projectId}/uploads/${id}?offset=${offset}`).set(H)
         .set('Content-Type', 'application/octet-stream').send(file.subarray(offset, offset + part));
@@ -251,6 +252,38 @@ describe('agreement upload', () => {
     assert.equal((await alice.get(`/api/projects/${projectId}/uploads/${id}`)).body.received_bytes, 0);
     const early = await alice.post(`/api/projects/${projectId}/uploads/${id}/complete`).set(H);
     assert.equal(early.status, 400);
+  });
+
+  test('parts can arrive in any order, twice, and after a restart of the browser', async () => {
+    const file = Buffer.concat([Buffer.from('%PDF-1.7\n'), crypto.randomBytes(20 * 1024)]);
+    const url = `/api/projects/${projectId}/uploads`;
+    const begin = (key) => alice.post(url).set(H)
+      .send({ agreement_type: 'client_contractor', file_name: 'Vol 3.pdf', size_bytes: file.length, file_key: key });
+    const first = await begin('2026-01-01');
+    const { upload_id: id, chunk_bytes: size } = first.body;
+    const send = (n) => alice.put(`${url}/${id}?offset=${n * size}`).set(H)
+      .set('Content-Type', 'application/octet-stream').send(file.subarray(n * size, (n + 1) * size));
+    const sent = await Promise.all([send(2), send(0), send(0)]);
+    assert.deepEqual(sent.map((r) => r.status), [200, 200, 200]);
+    const again = await begin('2026-01-01');
+    assert.equal(again.body.upload_id, id);
+    assert.deepEqual(again.body.parts.toSorted(), [0, 2]);
+    assert.notEqual((await begin('another date')).body.upload_id, id);
+    const short = await alice.put(`${url}/${id}?offset=${size}`).set(H)
+      .set('Content-Type', 'application/octet-stream').send(Buffer.alloc(10));
+    assert.equal(short.status, 400);
+    assert.equal((await alice.post(`${url}/${id}/complete`).set(H)).status, 400);
+    await send(1);
+    const done = await alice.post(`${url}/${id}/complete`).set(H).send({ volume_no: 3 });
+    assert.equal(done.status, 201, JSON.stringify(done.body));
+    assert.equal(done.body.document.volume_no, 3);
+    const docUrl = `/api/projects/${projectId}/documents/${done.body.document.id}`;
+    assert.equal(Buffer.compare((await alice.get(`${docUrl}/file`).buffer(true)).body, file), 0);
+    assert.equal((await alice.patch(docUrl).set(H).send({ volume_no: 4 })).status, 200);
+    assert.equal((await bob.patch(docUrl).set(H).send({ volume_no: 5 })).status, 404);
+    const project = (await alice.get(`/api/projects/${projectId}`)).body;
+    assert.equal(project.agreements[0].documents.find((d) => d.file_name === 'Vol 3.pdf').volume_no, 4);
+    assert.equal((await alice.delete(docUrl).set(H)).status, 200);
   });
 
   test('a file that is not a PDF is refused', async () => {

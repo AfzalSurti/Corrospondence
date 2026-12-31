@@ -1,10 +1,10 @@
 // Agreement files: upload in parts, view, delete; and job status.
 //
-// Large PDFs (your agreements are up to 177 MB) are sent in 8 MB parts:
-//   1. POST   /uploads                     -> starts an upload, returns its id
-//   2. PUT    /uploads/:uploadId?offset=N  -> sends one part (repeat)
+// Large PDFs (your agreements are up to 177 MB) are sent in small parts, several at the same time:
+//   1. POST   /uploads                     -> starts an upload, or finds the unfinished one of the same file
+//   2. PUT    /uploads/:uploadId?offset=N  -> sends one part (repeat; any order)
 //   3. POST   /uploads/:uploadId/complete  -> checks the file, stores it, queues a reading job
-// If the connection drops, the browser asks where to continue from and resends from there.
+// If the connection drops or the browser is closed, only the missing parts are sent again.
 import { Router } from 'express';
 import express from 'express';
 import crypto from 'node:crypto';
@@ -21,6 +21,8 @@ import { parseId } from '../middleware/auth.js';
 export const documentsRouter = Router({ mergeParams: true });
 
 const tmpDir = () => path.join(config.storageDir, 'tmp');
+// Uploads started before the parts became smaller still send 8 MB parts.
+const MAX_PART_BYTES = Math.max(config.chunkBytes, 8 * 1024 * 1024) + 1024;
 const partPath = (uploadId) => path.join(tmpDir(), `${uploadId}.part`);
 
 function parseUuid(value) {
@@ -47,7 +49,18 @@ const startSchema = z.object({
   volume_no: z.number().int().min(1).max(99).nullable().optional(),
   file_name: z.string().min(1).max(1000),
   size_bytes: z.number().int().positive(),
+  file_key: z.string().max(100).nullable().optional(),
 });
+
+const uploadState = (u) => ({
+  upload_id: u.id, size_bytes: u.size_bytes, chunk_bytes: u.part_bytes, received_bytes: u.received_bytes, parts: u.parts,
+});
+
+// Unfinished uploads are kept for a week so they can be continued, then removed.
+async function removeOldUploads() {
+  const { rows } = await query("DELETE FROM uploads WHERE created_at < now() - interval '7 days' RETURNING id");
+  await Promise.all(rows.map((u) => fsp.rm(partPath(u.id), { force: true })));
+}
 
 documentsRouter.post('/uploads', async (req, res) => {
   const body = startSchema.parse(req.body);
@@ -55,63 +68,78 @@ documentsRouter.post('/uploads', async (req, res) => {
   if (body.size_bytes > config.maxUploadBytes) {
     throw badRequest(`File is larger than ${Math.round(config.maxUploadBytes / 1024 / 1024)} MB`);
   }
+  await removeOldUploads();
+  const name = cleanFileName(body.file_name);
+  if (body.file_key) {
+    const { rows } = await query(
+      `SELECT * FROM uploads WHERE project_id = $1 AND created_by = $2 AND agreement_type = $3
+         AND file_name = $4 AND size_bytes = $5 AND file_key = $6 ORDER BY created_at DESC LIMIT 1`,
+      [req.projectId, req.user.id, body.agreement_type, name, body.size_bytes, body.file_key],
+    );
+    if (rows[0]) return res.json(uploadState(rows[0]));
+  }
   const id = crypto.randomUUID();
   await fsp.mkdir(tmpDir(), { recursive: true });
   await fsp.writeFile(partPath(id), '');
-  await query(
-    `INSERT INTO uploads (id, project_id, agreement_type, volume_no, file_name, size_bytes, created_by)
-     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-    [id, req.projectId, body.agreement_type, body.volume_no ?? null, cleanFileName(body.file_name),
-      body.size_bytes, req.user.id],
+  const { rows } = await query(
+    `INSERT INTO uploads (id, project_id, agreement_type, volume_no, file_name, size_bytes, created_by, part_bytes, file_key)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+    [id, req.projectId, body.agreement_type, body.volume_no ?? null, name, body.size_bytes, req.user.id,
+      config.chunkBytes, body.file_key ?? null],
   );
-  res.status(201).json({ upload_id: id, chunk_bytes: config.chunkBytes, received_bytes: 0 });
+  res.status(201).json(uploadState(rows[0]));
 });
 
-// Where to continue from after a dropped connection.
+// Which parts have arrived (to continue after a dropped connection).
 documentsRouter.get('/uploads/:uploadId', async (req, res) => {
-  const upload = await getUpload(req.projectId, parseUuid(req.params.uploadId));
-  res.json({ upload_id: upload.id, size_bytes: upload.size_bytes, received_bytes: upload.received_bytes });
+  res.json(uploadState(await getUpload(req.projectId, parseUuid(req.params.uploadId))));
 });
 
 // ---------- 2. One part ----------
 
 documentsRouter.put(
   '/uploads/:uploadId',
-  express.raw({ type: 'application/octet-stream', limit: config.chunkBytes + 1024 }),
+  express.raw({ type: 'application/octet-stream', limit: MAX_PART_BYTES }),
   async (req, res) => {
     const uploadId = parseUuid(req.params.uploadId);
     const offset = Number(req.query.offset);
     if (!Buffer.isBuffer(req.body) || req.body.length === 0) throw badRequest('Empty part');
-    if (req.body.length > config.chunkBytes) throw badRequest('Part is too large');
+    const upload = await getUpload(req.projectId, uploadId);
+    const partNo = offset / upload.part_bytes;
+    if (!Number.isInteger(partNo) || offset < 0 || offset >= upload.size_bytes) {
+      throw new HttpError(409, `Parts start at multiples of ${upload.part_bytes} bytes`);
+    }
+    const expected = Math.min(upload.part_bytes, upload.size_bytes - offset);
+    if (req.body.length !== expected) throw badRequest(`This part must be ${expected} bytes`);
 
-    const received = await transaction(async (client) => {
-      // Lock the row so two parts of the same upload can't be written at once.
-      const { rows } = await client.query(
-        'SELECT * FROM uploads WHERE id = $1 AND project_id = $2 FOR UPDATE',
-        [uploadId, req.projectId],
-      );
-      const upload = rows[0];
-      if (!upload) throw notFound('Upload not found');
-      if (offset !== upload.received_bytes) {
-        throw new HttpError(409, `Expected part starting at ${upload.received_bytes}`);
-      }
-      const newTotal = upload.received_bytes + req.body.length;
-      if (newTotal > upload.size_bytes) throw badRequest('More data than the file size given');
-      // Write at the exact position, so a retried part can never be added twice.
-      const handle = await fsp.open(partPath(uploadId), 'r+');
-      try {
-        await handle.write(req.body, 0, req.body.length, offset);
-      } finally {
-        await handle.close();
-      }
-      await client.query('UPDATE uploads SET received_bytes = $1 WHERE id = $2', [newTotal, uploadId]);
-      return newTotal;
-    });
+    // Write at the exact position, so parts can arrive in any order and a repeated part changes nothing.
+    let handle;
+    try {
+      handle = await fsp.open(partPath(uploadId), 'r+');
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      await discardUpload(uploadId);
+      throw notFound('Upload not found');
+    }
+    try {
+      await handle.write(req.body, 0, req.body.length, offset);
+    } finally {
+      await handle.close();
+    }
+    // Counted only after it is on disk, and only once.
+    await query(
+      `UPDATE uploads SET parts = array_append(parts, $2::integer), received_bytes = received_bytes + $3
+       WHERE id = $1 AND NOT ($2::integer = ANY (parts))`,
+      [uploadId, partNo, expected],
+    );
+    const received = (await getUpload(req.projectId, uploadId)).received_bytes;
     res.json({ received_bytes: received });
   },
 );
 
 // ---------- 3. Complete ----------
+
+const volumeSchema = z.object({ volume_no: z.number().int().min(1).max(99).nullable().optional() });
 
 function sha256OfFile(filePath) {
   return new Promise((resolve, reject) => {
@@ -134,7 +162,9 @@ async function startsWithPdfHeader(filePath) {
 
 documentsRouter.post('/uploads/:uploadId/complete', async (req, res) => {
   const uploadId = parseUuid(req.params.uploadId);
+  const volume = volumeSchema.parse(req.body ?? {}).volume_no; // may be typed while the file is being sent
   const upload = await getUpload(req.projectId, uploadId);
+  if (volume !== undefined) upload.volume_no = volume;
   if (upload.received_bytes !== upload.size_bytes) {
     throw badRequest(`File is incomplete: ${upload.received_bytes} of ${upload.size_bytes} bytes received`);
   }
@@ -222,6 +252,14 @@ documentsRouter.get('/documents/:documentId/file', async (req, res) => {
   res.setHeader('Content-Type', 'application/pdf');
   res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(doc.file_name)}`);
   res.sendFile(path.join(config.storageDir, doc.storage_path));
+});
+
+// Corrects the volume number of a stored file.
+documentsRouter.patch('/documents/:documentId', async (req, res) => {
+  const doc = await getDocument(req.projectId, parseId(req.params.documentId));
+  const { volume_no: volume } = volumeSchema.parse(req.body);
+  if (volume !== undefined) await query('UPDATE documents SET volume_no = $1 WHERE id = $2', [volume, doc.id]);
+  res.json({ ok: true });
 });
 
 documentsRouter.delete('/documents/:documentId', async (req, res) => {

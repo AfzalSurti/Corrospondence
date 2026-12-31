@@ -1,10 +1,12 @@
 // Page layout, login state and the list of pages (routes).
-import { createContext, useContext, useEffect, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { Link, Navigate, NavLink, Route, Routes, useLocation, useMatch, useNavigate } from 'react-router';
 import { api, projectName } from './api.js';
-import { DialogProvider, Icon, Loading, Stone, stoneText } from './components/ui.jsx';
+import { DialogProvider, Icon, Loading, Stone, stoneText, useDialogs } from './components/ui.jsx';
 import { ProjectNav } from './components/ProjectNav.jsx';
-import { ProjectContext, useLoadProject } from './hooks.js';
+import { UploadStatus } from './components/UploadStatus.jsx';
+import { ProjectContext, claimDrafts, useLoadProject, useUnsavedWarning } from './hooks.js';
+import { isUploading, onUploaded, startUploads, stopUploads, useUploads } from './uploads.js';
 import { LoginPage } from './pages/LoginPage.jsx';
 import { ProjectListPage } from './pages/ProjectListPage.jsx';
 import { ProjectFormPage } from './pages/ProjectFormPage.jsx';
@@ -23,11 +25,15 @@ const AuthContext = createContext(null);
 export const useAuth = () => useContext(AuthContext);
 
 export function App() {
-  const [user, setUser] = useState(undefined); // undefined = still checking, null = logged out
+  const [user, setUserState] = useState(undefined); // undefined = still checking, null = logged out
+  const setUser = useCallback((next) => {
+    if (next) claimDrafts(next.id);
+    setUserState(next);
+  }, []);
 
   useEffect(() => {
     api('/me').then(setUser).catch(() => setUser(null));
-  }, []);
+  }, [setUser]);
 
   if (user === undefined) return <Loading />;
 
@@ -71,6 +77,19 @@ function Layout({ children }) {
   const projectState = useLoadProject(projectId);
   const [project] = projectState;
   const [open, setOpen] = useState(false); // side bar on phones
+  const { confirm, toast } = useDialogs();
+  const uploading = useUploads().some(isUploading);
+
+  // Uploads run here, outside the screens, so changing the screen never stops them.
+  useEffect(() => {
+    startUploads(user.id);
+    const stopListening = onUploaded((file) => toast(`${file.name} is uploaded. Reading goes on by itself.`));
+    return () => {
+      stopListening();
+      stopUploads();
+    };
+  }, [user.id, toast]);
+  useUnsavedWarning(uploading);
 
   useEffect(() => {
     setOpen(false);
@@ -78,6 +97,11 @@ function Layout({ children }) {
   }, [pathname]);
 
   async function logout() {
+    if (uploading && !(await confirm({
+      title: 'Log out while files are uploading?',
+      text: 'The upload pauses. It continues when you log in again in this browser.',
+      action: 'Log out',
+    }))) return;
     await api('/logout', { method: 'POST' }).catch(() => {});
     setUser(null);
     navigate('/');
@@ -92,6 +116,7 @@ function Layout({ children }) {
             <Icon name={open ? 'close' : 'menu'} />
           </button>
           <Link to="/" className="brand">AE Correspondence</Link>
+          <UploadStatus short />
         </header>
         {open && <div className="scrim" onClick={() => setOpen(false)} />}
         <aside className={`sidebar ${open ? 'open' : ''}`}>
@@ -116,6 +141,7 @@ function Layout({ children }) {
               <NavLink to="/admin/ai-usage"><Icon name="chart" />AI usage</NavLink>
             </nav>
           )}
+          <UploadStatus />
           <div className="side-foot">
             <NavLink to="/account"><Icon name="user" /><span>{user.name}<small>{user.role === 'admin' ? 'Admin' : 'My account'}</small></span></NavLink>
             <button className="icon-button" onClick={logout} aria-label="Log out" title="Log out"><Icon name="logout" /></button>

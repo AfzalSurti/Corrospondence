@@ -17,8 +17,21 @@ Covers build order steps 4–7 in `BACKBONE.md` (step 7's launch part is in `DEP
 5. Progress ("Reading page 120 of 767 (40 with OCR)") is shown live on the project page. The
    job also refreshes `locked_at`, so a long OCR job is never treated as stuck.
 
-OCR runs one thread at low priority (`Nice=10`, `CPUQuota=150%`) so the other sites on the
-server stay fast. A 767-page fully scanned volume takes roughly 30–60 minutes.
+Scanned pages are read several at a time (`OCR_WORKERS`, by default up to 4, always leaving one
+processor free). The service has low priority (`Nice=10`, `CPUWeight=20`), so the other sites on the
+server go first. Letter drafts and attachments have their own lane in the worker and never wait for
+a long agreement. All of this runs on the server: closing the website does not stop it.
+
+Tesseract is told the resolution (`--dpi`): without it, it guesses, which changes the text.
+300 dpi is kept on purpose; 200 dpi is faster but changed about 1 word in 20 on clean scans.
+
+### Uploads (`frontend/src/uploads.js`, `backend/src/routes/documents.js`)
+
+- Uploads belong to the whole website, not to a screen; several files wait in one line.
+- 4 MB parts, 3 at a time, in any order. The `uploads` row lists the parts that have arrived.
+- The chosen file is kept in the browser (IndexedDB) until it has arrived. After a refresh or a
+  closed browser the upload continues with the missing parts when the same person opens the site
+  on that computer. Unfinished uploads are removed from the server after 7 days.
 
 ## 2. Clauses and changes (`ai-worker/clauses.py`, pure functions with tests)
 

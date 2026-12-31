@@ -1,7 +1,10 @@
 """Python worker: takes jobs from the PostgreSQL `jobs` table and does them.
 
 The Node API never calls this program. It only adds rows to `jobs`; this worker
-picks them up one at a time, does the work and writes the result back.
+picks them up, does the work and writes the result back. Work goes on whether or not anybody has
+the website open. There are two lanes, so a letter draft never waits for a long agreement:
+  reading lane   read_document, split_clauses
+  quick lane     read_attachment, draft_letter
 
 Job types:
   read_document    PDF -> page text (OCR where needed) -> clauses -> suggested changes
@@ -19,7 +22,9 @@ import argparse
 import logging
 import os
 import signal
+import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 import psycopg
@@ -39,6 +44,16 @@ MAX_ATTEMPTS = 3
 # worker was killed mid-job) and is tried again. Long jobs report progress often.
 STUCK_AFTER_MINUTES = 30
 MAX_ATTACHMENT_PAGES = 30
+READING_JOBS = ["read_document", "split_clauses"]
+
+
+def ocr_workers() -> int:
+    """How many pages are read by OCR at the same time (setting OCR_WORKERS, else up to 4).
+    One processor is always left for the website and the other sites on the server."""
+    try:
+        return max(1, int(os.environ.get("OCR_WORKERS") or min(4, (os.cpu_count() or 2) - 1)))
+    except ValueError:
+        return 1
 
 
 def load_env_file(path: Path) -> None:
@@ -52,10 +67,20 @@ def load_env_file(path: Path) -> None:
             os.environ.setdefault(key.strip(), value.strip())
 
 
+class ReadError(Exception):
+    """A problem with the file itself; the text is shown to the user as it is."""
+
+
 def open_pdf(path: Path):
     import pymupdf  # imported here so the tests don't need it
 
-    return pymupdf.open(path)
+    try:
+        pdf = pymupdf.open(path)
+    except pymupdf.FileDataError as error:
+        raise ReadError("The PDF is damaged and cannot be opened. Upload it again") from error
+    if pdf.needs_pass:
+        raise ReadError("The PDF is protected by a password. Upload it without the password")
+    return pdf
 
 
 class Worker:
@@ -63,6 +88,7 @@ class Worker:
         self.database_url = database_url
         self.storage_dir = storage_dir
         self.stopping = False
+        self.lane_error: Exception | None = None
         self.handlers = {
             "read_document": self.read_document,
             "split_clauses": self.split_clauses_job,
@@ -72,9 +98,10 @@ class Worker:
 
     # ---------- Queue ----------
 
-    def claim_job(self, conn: psycopg.Connection) -> dict | None:
+    def claim_job(self, conn: psycopg.Connection, reading_lane: bool | None = None) -> dict | None:
         """Takes the oldest waiting job. SKIP LOCKED lets several workers run side by side
-        without two of them taking the same job."""
+        without two of them taking the same job. reading_lane: True = only reading jobs,
+        False = only the others, None = any."""
         with conn.transaction():
             # Put stuck jobs back in the queue, or give up on them after MAX_ATTEMPTS.
             conn.execute(
@@ -89,8 +116,10 @@ class Worker:
                 """UPDATE jobs SET status = 'running', attempts = attempts + 1,
                           locked_at = now(), updated_at = now(), error = NULL
                    WHERE id = (SELECT id FROM jobs WHERE status = 'waiting'
+                                 AND (%(lane)s::boolean IS NULL OR (type = ANY(%(reading)s)) = %(lane)s)
                                ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)
-                   RETURNING *"""
+                   RETURNING *""",
+                {"lane": reading_lane, "reading": READING_JOBS},
             ).fetchone()
 
     def set_progress(self, conn, job_id: int, progress: int, message: str) -> None:
@@ -118,9 +147,9 @@ class Worker:
                 (error[:2000], job_id),
             )
 
-    def run_one(self, conn) -> bool:
+    def run_one(self, conn, reading_lane: bool | None = None) -> bool:
         """Does one job. Returns False when the queue is empty."""
-        job = self.claim_job(conn)
+        job = self.claim_job(conn, reading_lane)
         if job is None:
             return False
         handler = self.handlers.get(job["type"])
@@ -138,7 +167,7 @@ class Worker:
                                 message = 'Paused; will continue', updated_at = now() WHERE id = %s""", (job["id"],))
         except Exception as error:  # one bad job must not stop the worker
             log.exception("Job %s failed", job["id"])
-            text = str(error) if isinstance(error, AiError) else f"{type(error).__name__}: {error}"
+            text = str(error) if isinstance(error, (AiError, ReadError)) else f"{type(error).__name__}: {error}"
             self.fail(conn, job["id"], text)
             self.on_failure(conn, job, text)
         return True
@@ -155,15 +184,36 @@ class Worker:
             log.exception("Could not record failure")
 
     def run(self, once: bool = False) -> None:
-        with psycopg.connect(self.database_url, row_factory=dict_row, autocommit=True) as conn:
-            log.info("Worker started. OCR %s. Waiting for jobs.",
-                     "available" if reading.tesseract_available() else "NOT available (install tesseract-ocr)")
-            while not self.stopping:
-                did_work = self.run_one(conn)
-                if not did_work:
-                    if once:
-                        break
-                    time.sleep(POLL_SECONDS)
+        log.info("Worker started. OCR %s, %s pages at a time. Waiting for jobs.",
+                 "available" if reading.tesseract_available() else "NOT available (install tesseract-ocr)", ocr_workers())
+        if once:
+            with self.connect() as conn:
+                while not self.stopping and self.run_one(conn):
+                    pass
+            return
+        quick = threading.Thread(target=self.run_lane, args=(False,), name="quick lane")
+        quick.start()
+        try:
+            self.run_lane(True)
+        finally:
+            self.stopping = True
+            quick.join()
+        if self.lane_error:  # let the service manager start the worker again
+            raise self.lane_error
+
+    def connect(self) -> psycopg.Connection:
+        return psycopg.connect(self.database_url, row_factory=dict_row, autocommit=True)
+
+    def run_lane(self, reading_lane: bool) -> None:
+        try:
+            with self.connect() as conn:
+                while not self.stopping:
+                    if not self.run_one(conn, reading_lane):
+                        time.sleep(POLL_SECONDS)
+        except Exception as error:  # e.g. the database was restarted: stop both lanes
+            log.exception("Lane stopped")
+            self.lane_error = self.lane_error or error
+            self.stopping = True
 
     def safe_path(self, relative: str) -> Path:
         path = (self.storage_dir / relative).resolve()
@@ -196,38 +246,26 @@ class Worker:
             raw = [pdf[i].get_text("text") or "" for i in range(page_count)]
             repeated = reading.find_repeated_lines(raw)
 
-            # Pass 2: save each page as it is finished, so a stopped job continues from there.
+            # Pass 2: save the pages that have real text. Every finished page is saved at once,
+            # so a stopped job continues from there.
             done = {r["page_no"] for r in conn.execute(
                 "SELECT page_no FROM pages WHERE document_id = %s", (document_id,)).fetchall()}
             can_ocr = reading.tesseract_available()
-            ocr_pages = skipped_ocr = 0
+            skipped_ocr = 0
+            to_ocr = []
             for i in range(page_count):
-                page_no = i + 1
-                if page_no in done:
+                if i + 1 in done:
                     continue
-                if self.stopping:
-                    raise InterruptedError("Worker is stopping; the job will continue later")
                 text = reading.clean_page_text(raw[i], repeated)
-                method, confidence = "pdf_text", None
                 if reading.needs_ocr(text):
                     if can_ocr:
-                        png = pdf[i].get_pixmap(dpi=reading.OCR_DPI).tobytes("png")
-                        ocr_text, confidence = reading.ocr_png(png)
-                        text = reading.clean_page_text(ocr_text, repeated)
-                        method = "ocr"
-                        ocr_pages += 1
-                    else:
-                        skipped_ocr += 1
-                conn.execute(
-                    """INSERT INTO pages (document_id, page_no, text, method, ocr_confidence)
-                       VALUES (%s, %s, %s, %s, %s)
-                       ON CONFLICT (document_id, page_no) DO UPDATE
-                       SET text = EXCLUDED.text, method = EXCLUDED.method, ocr_confidence = EXCLUDED.ocr_confidence""",
-                    (document_id, page_no, text, method, confidence),
-                )
-                if page_no % 5 == 0 or page_no == page_count:
-                    progress(5 + 80 * page_no / page_count,
-                             f"Reading page {page_no} of {page_count}" + (f" ({ocr_pages} with OCR)" if ocr_pages else ""))
+                        to_ocr.append(i)
+                        continue
+                    skipped_ocr += 1
+                self.save_page(conn, document_id, i + 1, text, "pdf_text", None)
+
+            # Pass 3: the scanned pages, several at a time.
+            self.ocr_pages(conn, pdf, document_id, to_ocr, repeated, progress)
         finally:
             pdf.close()
 
@@ -242,6 +280,45 @@ class Worker:
         if skipped_ocr:
             message += f". {skipped_ocr} scanned pages could not be read: OCR is not installed"
         return message
+
+    def save_page(self, conn, document_id: int, page_no: int, text: str, method: str, confidence) -> None:
+        conn.execute(
+            """INSERT INTO pages (document_id, page_no, text, method, ocr_confidence)
+               VALUES (%s, %s, %s, %s, %s)
+               ON CONFLICT (document_id, page_no) DO UPDATE
+               SET text = EXCLUDED.text, method = EXCLUDED.method, ocr_confidence = EXCLUDED.ocr_confidence""",
+            (document_id, page_no, text, method, confidence),
+        )
+
+    def ocr_pages(self, conn, pdf, document_id: int, page_indexes: list[int], repeated: set[str], progress) -> None:
+        """Draws each page here (the PDF library allows only one thread) and lets several
+        Tesseract programs read the pictures side by side."""
+        total = len(page_indexes)
+        if not total:
+            return
+        workers = ocr_workers()
+        waiting = iter(page_indexes)
+        running: dict = {}
+        finished = 0
+        progress(8, f"Reading {total} scanned pages")
+        with ThreadPoolExecutor(workers) as pool:
+            while True:
+                # One picture more than workers, so none of them has to wait for the next page.
+                while len(running) <= workers and not self.stopping:
+                    i = next(waiting, None)
+                    if i is None:
+                        break
+                    running[pool.submit(reading.ocr_image, reading.page_image(pdf[i]))] = i + 1
+                if not running:
+                    break
+                for future in wait(running, return_when=FIRST_COMPLETED).done:
+                    page_no = running.pop(future)
+                    text, confidence = future.result()
+                    self.save_page(conn, document_id, page_no, reading.clean_page_text(text, repeated), "ocr", confidence)
+                    finished += 1
+                progress(8 + 78 * finished / total, f"Reading scanned pages: {finished} of {total}")
+        if finished < total:
+            raise InterruptedError("Worker is stopping; the job will continue later")
 
     def split_clauses_job(self, conn, job: dict) -> str:
         document_id = int(job["payload"]["document_id"])
@@ -348,7 +425,7 @@ class Worker:
                 self.set_progress(conn, job["id"], 100 * i / max(1, len(raw)), f"Reading page {i + 1}")
                 text = reading.clean_page_text(page_text, repeated)
                 if reading.needs_ocr(text) and reading.tesseract_available():
-                    text, _ = reading.ocr_png(pdf[i].get_pixmap(dpi=reading.OCR_DPI).tobytes("png"))
+                    text, _ = reading.ocr_image(reading.page_image(pdf[i]))
                 texts.append(text)
         finally:
             pdf.close()

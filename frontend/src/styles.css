@@ -88,9 +88,23 @@ main { max-width: 1240px; margin: 0 auto; padding: 32px 36px 64px; }
 .page-title { flex: 1 1 360px; }
 .page-title .status { vertical-align: middle; margin-left: 6px; }
 .intro { color: var(--muted); margin-top: 6px; max-width: 72ch; }
-.back { display: inline-flex; align-items: center; gap: 4px; margin-bottom: 8px; text-decoration: none; font-weight: 500; }
+
 .actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .actions.end { justify-content: flex-end; }
+
+.crumbs { display: flex; align-items: center; gap: 14px; margin-bottom: 12px; font-weight: 500; }
+button.back { min-height: 36px; padding: 4px 14px 4px 8px; gap: 4px; }
+
+.upload-status { margin-top: auto; display: grid; gap: 8px; padding: 12px; border-radius: 10px; background: #0b5a40; color: #fff; text-decoration: none; }
+.upload-status:hover { background: #126a4d; }
+.upload-title { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.upload-title strong { margin-left: auto; }
+.upload-status small { font-size: 0.8125rem; line-height: 1.35; color: #d9ebe2; overflow-wrap: anywhere; }
+.upload-status progress, .upload-status progress::-webkit-progress-bar { background: #2f7a60; }
+.upload-status progress::-webkit-progress-value { background: var(--yellow); }
+.upload-status progress::-moz-progress-bar { background: var(--yellow); }
+.upload-status + .side-foot { margin-top: 0; }
+.upload-chip { display: flex; align-items: center; gap: 6px; margin-left: auto; min-height: 36px; padding: 0 12px; border-radius: 18px; background: var(--yellow); color: var(--ink); font-weight: 700; text-decoration: none; }
 
 /* ---------- Buttons and fields ---------- */
 button, .button {
@@ -245,8 +259,9 @@ dialog.modal::backdrop { background: rgb(0 30 20 / 55%); }
 .drop input { position: absolute; opacity: 0; width: 1px; height: 1px; min-height: 0; padding: 0; }
 .drop > .icon { color: var(--green); }
 .drop strong { display: block; }
-.upload-row { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; margin-top: 12px; }
-.upload-row label { width: 150px; }
+
+.doc-side { display: flex; align-items: center; gap: 6px; }
+.doc-side input { width: 64px; }
 
 .facts { margin: 0; display: grid; gap: 12px; }
 .facts dt { color: var(--muted); font-size: 0.875rem; }
@@ -347,6 +362,7 @@ details .clause-text { max-height: 360px; overflow: auto; margin-bottom: 12px; f
   .login { align-self: start; }
 }
 @media (max-width: 680px) {
+  .doc-side { flex-direction: column-reverse; align-items: flex-end; }
   .page-head { position: relative; margin-bottom: 18px; }
   .page-head > .page-title { padding-right: 44px; }
   .page-head .menu { position: absolute; right: -8px; top: -6px; }

@@ -24,6 +24,7 @@ export async function startTestServer() {
   process.env.SESSION_SECRET = 'test-secret-that-is-long-enough-for-tests-0123456789';
   process.env.FILE_STORAGE_DIR = path.join(tmp, 'storage');
   process.env.MAX_UPLOAD_MB = '50';
+  process.env.UPLOAD_PART_BYTES ??= '8192'; // small, so the tests really use several parts
 
   // Imported only now, so they read the settings above.
   const { migrate } = await import('../src/migrate.js');

@@ -5,7 +5,7 @@ import { Link, useNavigate, useParams } from 'react-router';
 import { PARTY_TEXT, api, formatDate, formatDateTime, pdfPageLink, today } from '../api.js';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
 import { Icon, Loading, Menu, Modal, PageHead, Progress, useDialogs } from '../components/ui.jsx';
-import { useProject, usePoll, useUnsavedWarning } from '../hooks.js';
+import { readDraft, useKeepDraft, useProject, usePoll, useUnsavedWarning } from '../hooks.js';
 
 const FIELDS = ['subject', 'to_party', 'to_name', 'to_address', 'kind_attention', 'signatory_name', 'signatory_designation', 'copy_to', 'letter_date', 'body'];
 
@@ -27,13 +27,16 @@ export function LetterPage() {
   const [issue, setIssue] = useState(null); // { letter_no, letter_date } while the issue box is open
   const [error, setError] = useState(null);
 
+  const draftName = `letter-${letterId}`;
+
   const load = useCallback(async ({ keepForm = false } = {}) => {
     try {
       const row = await api(`/projects/${projectId}/letters/${letterId}`);
       setLetter(row);
       if (!keepForm) {
-        setForm(toForm(row));
-        setDirty(false);
+        const draft = row.status !== 'issued' && readDraft(draftName, JSON.stringify(toForm(row)));
+        setForm(draft || toForm(row));
+        setDirty(Boolean(draft));
       }
       setInstructions((v) => v || row.instructions || '');
       return row;
@@ -41,7 +44,7 @@ export function LetterPage() {
       setError(err);
       return null;
     }
-  }, [projectId, letterId]);
+  }, [projectId, letterId, draftName]);
   useEffect(() => {
     load();
   }, [load]);
@@ -58,6 +61,7 @@ export function LetterPage() {
   }, drafting, 3000);
 
   useUnsavedWarning(dirty);
+  useKeepDraft(draftName, letter ? JSON.stringify(toForm(letter)) : undefined, form, dirty);
   const set = (k) => (e) => {
     setForm({ ...form, [k]: e.target.value });
     setDirty(true);
@@ -218,6 +222,7 @@ export function LetterPage() {
             <div className="save-bar">
               <button className="secondary" onClick={() => save()} disabled={!dirty || drafting}>Save</button>
               <span className="muted">{dirty ? 'Unsaved changes' : 'Saved'}</span>
+              {dirty && <button className="link" onClick={() => { setForm(toForm(letter)); setDirty(false); }}>Discard</button>}
               {letter.status === 'draft' && <button className="push" disabled={drafting} onClick={approve}><Icon name="check" size={18} />Approve</button>}
               {letter.status === 'approved' && <button className="push" onClick={openIssue}>Issue letter</button>}
             </div>

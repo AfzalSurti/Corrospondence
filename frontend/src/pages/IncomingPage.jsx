@@ -4,7 +4,7 @@ import { Link, useNavigate, useParams } from 'react-router';
 import { AGREEMENT_TYPES, LETTER_STATUS_TEXT, api, formatBytes, today, uploadAttachment } from '../api.js';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
 import { Icon, Loading, Menu, PageHead, useDialogs } from '../components/ui.jsx';
-import { useProject, usePoll, useUnsavedWarning } from '../hooks.js';
+import { clearDraft, readDraft, useKeepDraft, useProject, usePoll, useUnsavedWarning } from '../hooks.js';
 
 const emptyForm = () => ({
   from_party: 'contractor', sender_name: '', reference_no: '', letter_date: '', received_date: today(),
@@ -17,13 +17,15 @@ export function IncomingPage() {
   const navigate = useNavigate();
   const { confirm, toast } = useDialogs();
   const [, reloadProject] = useProject();
-  const [form, setForm] = useState(isNew ? emptyForm() : null);
+  const draftName = `incoming-${projectId}-${incomingId ?? 'new'}`;
+  const [base, setBase] = useState(isNew ? 'new' : undefined); // the saved values, as text
+  const [form, setForm] = useState(() => (isNew ? readDraft(draftName, 'new') ?? emptyForm() : null));
   const [incoming, setIncoming] = useState(null);
   const [files, setFiles] = useState([]);
   const [instructions, setInstructions] = useState('');
   const [saving, setSaving] = useState(false);
   const [drafting, setDrafting] = useState(false);
-  const [touched, setTouched] = useState(false);
+  const [touched, setTouched] = useState(() => isNew && Boolean(readDraft(draftName, 'new')));
   const [error, setError] = useState(null);
 
   const load = useCallback(() => {
@@ -31,10 +33,15 @@ export function IncomingPage() {
     api(`/projects/${projectId}/incoming/${incomingId}`)
       .then((row) => {
         setIncoming(row);
-        setForm((f) => f ?? Object.fromEntries(Object.keys(emptyForm()).map((k) => [k, row[k] ?? ''])));
+        const saved = Object.fromEntries(Object.keys(emptyForm()).map((k) => [k, row[k] ?? '']));
+        const text = JSON.stringify(saved);
+        const draft = readDraft(draftName, text);
+        setBase(text);
+        setForm((f) => f ?? draft ?? saved);
+        if (draft) setTouched(true);
       })
       .catch(setError);
-  }, [projectId, incomingId, isNew]);
+  }, [projectId, incomingId, isNew, draftName]);
   useEffect(() => {
     load();
   }, [load]);
@@ -42,6 +49,7 @@ export function IncomingPage() {
 
   const dirty = touched || files.length > 0;
   useUnsavedWarning(dirty);
+  useKeepDraft(draftName, base, form, touched);
   const set = (k) => (e) => {
     setForm({ ...form, [k]: e.target.value });
     setTouched(true);
@@ -58,6 +66,7 @@ export function IncomingPage() {
       for (const file of files) await uploadAttachment(projectId, row.id, file);
       setFiles([]);
       setTouched(false);
+      clearDraft(draftName);
       reloadProject();
       toast('Saved');
       if (isNew) navigate(`/projects/${projectId}/incoming/${row.id}`, { replace: true });
@@ -69,6 +78,12 @@ export function IncomingPage() {
     } finally {
       setSaving(false);
     }
+  }
+
+  function discard() {
+    setForm(isNew ? emptyForm() : JSON.parse(base));
+    setFiles([]);
+    setTouched(false);
   }
 
   async function draftReply() {
@@ -192,6 +207,7 @@ export function IncomingPage() {
           <div className="actions">
             <button type="submit" disabled={saving || (!isNew && !dirty)}>{saving ? 'Saving…' : isNew ? 'Save and continue' : 'Save changes'}</button>
             {!isNew && dirty && <span className="muted">Unsaved changes</span>}
+            {dirty && <button type="button" className="link" onClick={discard}>Discard</button>}
           </div>
         </form>
         <div className="side">{reply}</div>

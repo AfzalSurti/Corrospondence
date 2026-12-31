@@ -15,9 +15,10 @@ Restart=always
 RestartSec=10
 # The worker stops after the current page on SIGTERM; give OCR time to finish it.
 TimeoutStopSec=300
-# Low priority: OCR must not slow the other sites on this server.
+# OCR uses the processors only when they are free: the other sites on this server go first
+# (CPUWeight: 100 is normal). worker.py also leaves one processor free, see OCR_WORKERS in .env.
 Nice=10
-CPUQuota=150%
+CPUWeight=20
 NoNewPrivileges=true
 PrivateTmp=true
 

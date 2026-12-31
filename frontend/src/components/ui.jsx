@@ -1,6 +1,6 @@
 // Small building blocks used by every screen: icons, page header, dialogs, messages.
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router';
+import { Link, useNavigate } from 'react-router';
 
 // ---------- Icons (drawn on a 24 x 24 grid, coloured by the text around them) ----------
 
@@ -61,6 +61,8 @@ export const stoneText = (p) => p?.nh_no?.match(/\d+[A-Z]?/)?.[0] || p?.code?.ma
 // ---------- Page parts ----------
 
 export function PageHead({ title, tabTitle, back, children, intro, status }) {
+  const navigate = useNavigate();
+  const canGoBack = window.history.state?.idx > 0; // there is an earlier screen of this site
   const name = tabTitle || (typeof title === 'string' ? title : '');
   useEffect(() => {
     document.title = name ? `${name} · AE Correspondence` : 'AE Correspondence';
@@ -68,7 +70,12 @@ export function PageHead({ title, tabTitle, back, children, intro, status }) {
   return (
     <header className="page-head">
       <div className="page-title">
-        {back && <Link className="back" to={back.to}><Icon name="left" size={16} />{back.label}</Link>}
+        {(canGoBack || back) && (
+          <div className="crumbs">
+            <button type="button" className="secondary back" onClick={() => (canGoBack ? navigate(-1) : navigate(back.to))}><Icon name="left" size={18} />Back</button>
+            {back && <Link to={back.to}>{back.label}</Link>}
+          </div>
+        )}
         <h1>{title}{status && <> {status}</>}</h1>
         {intro && <p className="intro">{intro}</p>}
       </div>
@@ -191,7 +198,7 @@ export function DialogProvider({ children }) {
             {ask.text && <p>{ask.text}</p>}
             {ask.input && (
               <label>{ask.input.label}
-                <input name="value" type={ask.input.type || 'text'} minLength={ask.input.minLength} autoComplete="off" required autoFocus />
+                <input name="value" type={ask.input.type || 'text'} minLength={ask.input.minLength} min={ask.input.min} max={ask.input.max} defaultValue={ask.input.value} autoComplete="off" required autoFocus />
               </label>
             )}
             <div className="actions end">

@@ -1,11 +1,12 @@
 // One project: what to do next, its agreement files (with upload), its details and its people.
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
-import { AGREEMENT_TYPES, api, formatBytes, formatDate, formatDateTime, projectName, uploadPdf } from '../api.js';
+import { AGREEMENT_TYPES, api, formatBytes, formatDate, formatDateTime, projectName } from '../api.js';
 import { useAuth } from '../App.jsx';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
 import { Icon, Loading, Menu, PageHead, Progress, useDialogs } from '../components/ui.jsx';
 import { useProject, usePoll } from '../hooks.js';
+import { addUpload, cancelUpload, onUploaded, retryUpload, setUploadVolume, uploadText, useUploads } from '../uploads.js';
 
 const READING_JOBS = ['read_document', 'split_clauses'];
 const isActive = (job) => ['waiting', 'running'].includes(job?.status);
@@ -26,6 +27,7 @@ export function ProjectPage() {
   useEffect(() => {
     reload();
   }, [reload]);
+  useEffect(() => onUploaded((file) => String(file.projectId) === projectId && reload()), [projectId, reload]);
   // While a file is being read, refresh every few seconds to show progress.
   usePoll(reload, jobs.some((j) => isActive(j) && READING_JOBS.includes(j.type)), 4000);
 
@@ -77,7 +79,7 @@ export function ProjectPage() {
       <div className="split">
         <div>
           {Object.entries(AGREEMENT_TYPES).map(([type, title]) => (
-            <AgreementSection key={type} projectId={p.id} type={type} title={title} jobs={jobs} onChange={reload}
+            <AgreementSection key={type} projectId={p.id} projectName={projectName(p)} type={type} title={title} jobs={jobs} onChange={reload}
               documents={p.agreements.find((a) => a.type === type)?.documents ?? []} />
           ))}
         </div>
@@ -128,35 +130,30 @@ function Steps({ project: p }) {
   );
 }
 
-function AgreementSection({ projectId, type, title, documents, jobs, onChange }) {
-  const { confirm, toast } = useDialogs();
-  const [file, setFile] = useState(null);
-  const [volume, setVolume] = useState('');
-  const [progress, setProgress] = useState(null);
+const jobFor = (jobs, doc) => jobs.find((j) => READING_JOBS.includes(j.type) && Number(j.payload?.document_id) === doc.id);
+
+function AgreementSection({ projectId, projectName: name, type, title, documents, jobs, onChange }) {
+  const { confirm } = useDialogs();
+  const uploads = useUploads().filter((u) => u.projectId === projectId && u.type === type);
   const [over, setOver] = useState(false);
   const [error, setError] = useState(null);
 
-  function choose(chosen) {
-    if (!chosen) return;
-    setError(null);
-    if (!/\.pdf$/i.test(chosen.name)) return setError(new Error('Choose a PDF file.'));
-    setFile(chosen);
+  // Every chosen file joins the line at once; more can be added while others are being sent.
+  function choose(files) {
+    const chosen = [...files];
+    const wrong = chosen.filter((f) => !/\.pdf$/i.test(f.name) || f.size === 0);
+    setError(wrong.length ? new Error(`Only PDF files can be uploaded. Not added: ${wrong.map((f) => f.name).join(', ')}`) : null);
+    for (const file of chosen) if (!wrong.includes(file)) addUpload({ projectId, projectName: name, type, file });
   }
 
-  async function upload(e) {
-    e.preventDefault();
-    setError(null);
-    setProgress(0);
+  async function setVolume(doc) {
+    const value = await confirm({ title: 'Volume number', text: doc.file_name, action: 'Save', input: { label: 'Volume (1 to 99)', type: 'number', min: 1, max: 99, value: doc.volume_no ?? '' } });
+    if (!value) return;
     try {
-      await uploadPdf(projectId, file, { agreementType: type, volumeNo: volume ? Number(volume) : null, onProgress: setProgress });
-      setFile(null);
-      setVolume('');
-      toast('Uploaded. Reading starts by itself.');
+      await api(`/projects/${projectId}/documents/${doc.id}`, { method: 'PATCH', body: { volume_no: Number(value) } });
       onChange();
     } catch (err) {
       setError(err);
-    } finally {
-      setProgress(null);
     }
   }
 
@@ -189,40 +186,65 @@ function AgreementSection({ projectId, type, title, documents, jobs, onChange })
       <div className="card-head"><h2>{title}</h2></div>
       {documents.map((d) => (
         <Document key={d.id} projectId={projectId} type={type} doc={d}
-          job={jobs.find((j) => READING_JOBS.includes(j.type) && Number(j.payload?.document_id) === d.id)}
-          onRead={readAgain} onRemove={remove} />
+          job={jobFor(jobs, d)}
+          onRead={readAgain} onRemove={remove} onVolume={setVolume} />
       ))}
-      <form onSubmit={upload} style={{ marginTop: documents.length ? 14 : 0 }}>
-        {!file && (
-          <label className={`drop ${over ? 'over' : ''}`}
-            onDragOver={(e) => { e.preventDefault(); setOver(true); }} onDragLeave={() => setOver(false)}
-            onDrop={(e) => { e.preventDefault(); setOver(false); choose(e.dataTransfer.files[0]); }}>
-            <Icon name="upload" size={28} />
-            <span><strong>{documents.length ? 'Add another volume' : 'Upload the agreement'}</strong><span className="muted">Drop a PDF here or click to choose one</span></span>
-            <input type="file" accept="application/pdf,.pdf" onChange={(e) => { choose(e.target.files[0]); e.target.value = ''; }} />
-          </label>
-        )}
-        {file && (
-          <div>
-            <strong>{file.name}</strong> <span className="muted">{formatBytes(file.size)}</span>
-            {progress === null ? (
-              <div className="upload-row">
-                <label>Volume (optional)<input type="number" min="1" max="99" value={volume} onChange={(e) => setVolume(e.target.value)} /></label>
-                <button type="submit">Upload</button>
-                <button type="button" className="secondary" onClick={() => setFile(null)}>Cancel</button>
-              </div>
-            ) : (
-              <Progress value={progress} max={1}>{progress === 1 ? 'Checking the file…' : `Uploading, ${Math.round(progress * 100)}%. Keep this page open.`}</Progress>
-            )}
-          </div>
-        )}
-      </form>
+      {uploads.map((u) => <Uploading key={u.id} item={u} />)}
+      <label className={`drop ${over ? 'over' : ''}`} style={{ marginTop: documents.length + uploads.length ? 14 : 0 }}
+        onDragOver={(e) => { e.preventDefault(); setOver(true); }} onDragLeave={() => setOver(false)}
+        onDrop={(e) => { e.preventDefault(); setOver(false); choose(e.dataTransfer.files); }}>
+        <Icon name="upload" size={28} />
+        <span>
+          <strong>{documents.length + uploads.length ? 'Add more volumes' : 'Upload the agreement'}</strong>
+          <span className="muted">Drop PDFs here or click to choose. You can pick all volumes together.</span>
+        </span>
+        <input type="file" accept="application/pdf,.pdf" multiple onChange={(e) => { choose(e.target.files); e.target.value = ''; }} />
+      </label>
+      {(uploads.length > 0 || documents.some((d) => isActive(jobFor(jobs, d)))) && (
+        <p className="hint" style={{ marginTop: 10 }}>
+          {uploads.length > 0
+            ? 'You can use the other pages meanwhile. Keep the website open until the upload is finished; if it closes, the upload continues next time you open it here.'
+            : 'Reading happens on the server. You can close the website; it goes on by itself.'}
+        </p>
+      )}
       {error && <div style={{ marginTop: 12 }}><ErrorMessage error={error} /></div>}
     </section>
   );
 }
 
-function Document({ projectId, type, doc: d, job, onRead, onRemove }) {
+// A file on its way to the server.
+function Uploading({ item: u }) {
+  const { confirm } = useDialogs();
+  const failed = u.status === 'error';
+  async function cancel() {
+    if (failed || (await confirm({ title: 'Stop this upload?', text: `“${u.name}” is not added to the project.`, action: 'Stop upload', danger: true }))) cancelUpload(u.id);
+  }
+  return (
+    <div className="doc">
+      <Icon name="upload" />
+      <div>
+        <strong>{u.name}</strong>
+        {failed ? (
+          <>
+            <p className="danger-text small">{u.message}</p>
+            <button type="button" className="link" onClick={() => retryUpload(u.id)}>Try again</button>
+          </>
+        ) : <Progress value={u.sent} max={u.size}>{uploadText(u)}</Progress>}
+      </div>
+      <div className="doc-side">
+        {!failed && u.status !== 'checking' && (
+          <label className="inline">Volume
+            <input type="number" min="1" max="99" value={u.volume ?? ''}
+              onChange={(e) => setUploadVolume(u.id, e.target.value ? Math.min(99, Math.max(1, Math.trunc(Number(e.target.value)))) : null)} />
+          </label>
+        )}
+        <button type="button" className="icon-button" aria-label={`Stop uploading ${u.name}`} title={failed ? 'Remove' : 'Stop'} onClick={cancel}><Icon name="close" size={18} /></button>
+      </div>
+    </div>
+  );
+}
+
+function Document({ projectId, type, doc: d, job, onRead, onRemove, onVolume }) {
   const finished = ['ready', 'failed'].includes(d.status);
   return (
     <div className="doc">
@@ -244,6 +266,7 @@ function Document({ projectId, type, doc: d, job, onRead, onRemove }) {
         {!isActive(job) && d.status === 'failed' && d.error && <p className="danger-text small">{d.error.slice(0, 200)}</p>}
       </div>
       <Menu label={`Actions for ${d.file_name}`} items={[
+        { label: 'Change volume number', onClick: () => onVolume(d) },
         finished && { label: 'Find clauses again', onClick: () => onRead(d, true) },
         finished && { label: 'Read whole file again', onClick: () => onRead(d, false) },
         { label: 'Delete file', danger: true, onClick: () => onRemove(d) },

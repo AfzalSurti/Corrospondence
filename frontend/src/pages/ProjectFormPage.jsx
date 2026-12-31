@@ -3,8 +3,8 @@ import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { api } from '../api.js';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
-import { Loading, PageHead } from '../components/ui.jsx';
-import { useProject } from '../hooks.js';
+import { Loading, PageHead, useDialogs } from '../components/ui.jsx';
+import { clearDraft, readDraft, useKeepDraft, useProject, useUnsavedWarning } from '../hooks.js';
 
 const PROJECT_FIELDS = [
   ['code', 'Project code', 'e.g. GSAE2601R'],
@@ -86,13 +86,26 @@ export function ProjectFormPage() {
   const { projectId } = useParams();
   const navigate = useNavigate();
   const [, reloadProject] = useProject();
-  const [form, setForm] = useState(projectId ? null : emptyForm());
+  const { toast } = useDialogs();
+  const draftName = `project-${projectId ?? 'new'}`;
+  const [base, setBase] = useState(projectId ? undefined : 'new'); // the saved values, as text
+  const [form, setForm] = useState(projectId ? null : () => readDraft(draftName, 'new') ?? emptyForm());
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    if (projectId) api(`/projects/${projectId}`).then((p) => setForm(toForm(p))).catch(setError);
-  }, [projectId]);
+    if (!projectId) return;
+    api(`/projects/${projectId}`).then((p) => {
+      const saved = JSON.stringify(toForm(p));
+      const draft = readDraft(draftName, saved);
+      setBase(saved);
+      setForm(draft ?? toForm(p));
+      if (draft) toast('Your unsaved changes are back');
+    }).catch(setError);
+  }, [projectId, draftName, toast]);
+  const changed = Boolean(form) && JSON.stringify(form) !== (projectId ? base : JSON.stringify(emptyForm()));
+  useKeepDraft(draftName, base, form, changed);
+  useUnsavedWarning(changed && !busy);
 
   if (!form) return error ? <ErrorMessage error={error} /> : <Loading />;
 
@@ -101,6 +114,12 @@ export function ProjectFormPage() {
     setForm({ ...form, parties: { ...form.parties, [type]: { ...form.parties[type], [key]: e.target.value } } });
   const setDate = (rowKey, key) => (e) =>
     setForm({ ...form, dates: { ...form.dates, [rowKey]: { ...form.dates[rowKey], [key]: e.target.value } } });
+
+  // After saving, Back must not return to the finished form.
+  function leave(to) {
+    if (projectId && window.history.state?.idx > 0) navigate(-1);
+    else navigate(to, { replace: true });
+  }
 
   async function submit(e) {
     e.preventDefault();
@@ -111,7 +130,8 @@ export function ProjectFormPage() {
         ? await api(`/projects/${projectId}`, { method: 'PATCH', body: toBody(form) })
         : await api('/projects', { method: 'POST', body: toBody(form) });
       reloadProject();
-      navigate(`/projects/${saved.id}`);
+      clearDraft(draftName);
+      leave(`/projects/${saved.id}`);
     } catch (err) {
       setError(err);
       setBusy(false);
@@ -163,7 +183,7 @@ export function ProjectFormPage() {
         </div>)}
       <div className="save-bar">
         <button type="submit" disabled={busy}>{busy ? 'Saving…' : projectId ? 'Save changes' : 'Create project'}</button>
-        <Link className="button secondary" to={projectId ? `/projects/${projectId}` : '/'}>Cancel</Link>
+        <button type="button" className="secondary" onClick={() => { clearDraft(draftName); leave(projectId ? `/projects/${projectId}` : '/'); }}>Cancel</button>
       </div>
     </form>
   );

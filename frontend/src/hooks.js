@@ -40,3 +40,31 @@ export function useUnsavedWarning(dirty) {
     return () => window.removeEventListener('beforeunload', warn);
   }, [dirty]);
 }
+
+// Unsaved typing is kept in this browser tab, so leaving a screen does not lose it.
+// It is given back only while the saved data it was based on is still the same.
+const draftKey = (key) => `draft:${key}`;
+export function readDraft(key, base) {
+  try {
+    const draft = JSON.parse(sessionStorage.getItem(draftKey(key)));
+    return draft && draft.base === base ? draft.form : null;
+  } catch {
+    return null;
+  }
+}
+export const clearDraft = (key) => sessionStorage.removeItem(draftKey(key));
+export function useKeepDraft(key, base, form, changed) {
+  useEffect(() => {
+    if (!form || base === undefined) return;
+    try {
+      if (changed) sessionStorage.setItem(draftKey(key), JSON.stringify({ base, form }));
+      else clearDraft(key);
+    } catch { /* storage full: typing still works, it is only not kept */ }
+  }, [key, base, form, changed]);
+}
+// Drafts belong to one person: another login in the same tab starts clean.
+export function claimDrafts(userId) {
+  if (sessionStorage.getItem('draft-owner') === String(userId)) return;
+  Object.keys(sessionStorage).filter((k) => k.startsWith('draft:')).forEach((k) => sessionStorage.removeItem(k));
+  sessionStorage.setItem('draft-owner', String(userId));
+}

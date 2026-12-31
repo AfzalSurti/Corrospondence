@@ -69,11 +69,17 @@ def tesseract_available() -> bool:
     return shutil.which("tesseract") is not None
 
 
-def ocr_png(png: bytes, lang: str = "eng") -> tuple[str, float | None]:
+def page_image(page) -> bytes:
+    """Draws a PDF page for OCR. PNM is not compressed: the same picture as a PNG,
+    made much faster. It does not say its resolution, so ocr_image must tell Tesseract."""
+    return page.get_pixmap(dpi=OCR_DPI).tobytes("pnm")
+
+
+def ocr_image(image: bytes, lang: str = "eng") -> tuple[str, float | None]:
     """Runs Tesseract on one page image. Returns (text, average word confidence 0-100)."""
     result = subprocess.run(
-        ["tesseract", "stdin", "stdout", "-l", lang, "--psm", "3", "tsv"],
-        input=png,
+        ["tesseract", "stdin", "stdout", "-l", lang, "--psm", "3", "--dpi", str(OCR_DPI), "tsv"],
+        input=image,
         capture_output=True,
         timeout=OCR_TIMEOUT_SECONDS,
         check=True,

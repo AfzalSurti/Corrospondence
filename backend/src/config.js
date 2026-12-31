@@ -24,6 +24,7 @@ export const config = {
   sessionSecret,
   storageDir: path.resolve(backendDir, process.env.FILE_STORAGE_DIR || '../storage'),
   maxUploadBytes: Number(process.env.MAX_UPLOAD_MB || 600) * 1024 * 1024,
-  chunkBytes: 8 * 1024 * 1024,
+  // Size of one upload part. Small parts lose little when a connection drops; the browser sends several at once.
+  chunkBytes: Number(process.env.UPLOAD_PART_BYTES || 4 * 1024 * 1024),
   sessionHours: 12,
 };
