@@ -1,12 +1,13 @@
 // Clause changes suggested by the reading (Part II and corrigenda). A user confirms or
 // rejects each one; until then, drafts show a warning on those clauses.
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { AGREEMENT_TYPES, CHANGE_TEXT, SOURCE_TEXT, api, formatDate, formatDateTime, pdfPageLink } from '../api.js';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
 import { Empty, Icon, Loading, PageHead, useDialogs } from '../components/ui.jsx';
 import { useProject } from '../hooks.js';
 
+const PAGE = 50;
 const STATUS_TABS = [['suggested', 'To check'], ['confirmed', 'Confirmed'], ['rejected', 'Rejected']];
 
 export function ChangesPage() {
@@ -16,27 +17,64 @@ export function ChangesPage() {
   const [status, setStatus] = useState('suggested');
   const [agreementType, setAgreementType] = useState('');
   const [changes, setChanges] = useState(null);
+  const [total, setTotal] = useState(0);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [selected, setSelected] = useState(new Set());
   const [error, setError] = useState(null);
 
-  const load = useCallback(() => {
-    const q = new URLSearchParams({ status });
+  // The changes come 50 at a time. After a decision, as many as were on the screen are loaded again.
+  const call = useRef(0);
+  const fetchPage = useCallback((offset, limit) => {
+    const q = new URLSearchParams({ status, offset, limit });
     if (agreementType) q.set('agreement_type', agreementType);
-    return api(`/projects/${projectId}/clause-changes?${q}`)
-      .then((rows) => { setChanges(rows); setSelected(new Set()); })
-      .catch(setError);
+    return api(`/projects/${projectId}/clause-changes?${q}`);
   }, [projectId, status, agreementType]);
+  const load = useCallback(async (count = PAGE) => {
+    const mine = ++call.current;
+    try {
+      const rows = [];
+      let found = 0;
+      do {
+        const page = await fetchPage(rows.length, Math.min(200, count - rows.length));
+        found = page.total;
+        rows.push(...page.changes);
+        if (!page.changes.length) break;
+      } while (rows.length < Math.min(count, found));
+      if (mine !== call.current) return; // another tab of the screen was chosen meanwhile
+      setChanges(rows);
+      setTotal(found);
+      setSelected(new Set());
+    } catch (err) {
+      if (mine === call.current) setError(err);
+    }
+  }, [fetchPage]);
   useEffect(() => {
     setChanges(null);
     load();
   }, [load]);
+
+  async function more() {
+    const mine = call.current;
+    setLoadingMore(true);
+    try {
+      const page = await fetchPage(changes.length, PAGE);
+      if (mine !== call.current) return;
+      const known = new Set(changes.map((c) => c.id));
+      setChanges([...changes, ...page.changes.filter((c) => !known.has(c.id))]);
+      setTotal(page.total);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setLoadingMore(false);
+    }
+  }
 
   async function decide(change, body, message) {
     setError(null);
     try {
       await api(`/projects/${projectId}/clause-changes/${change.id}`, { method: 'PATCH', body });
       toast(message);
-      await load();
+      await load(Math.max(PAGE, changes.length));
       reloadProject();
     } catch (err) {
       setError(err);
@@ -48,7 +86,7 @@ export function ChangesPage() {
     if (!(await confirm({ title: `${yes ? 'Confirm' : 'Reject'} ${selected.size} changes?`, text: yes ? 'They will be used for the clause in force and in letters.' : 'They will not be used.', action: yes ? 'Confirm all' : 'Reject all', danger: !yes }))) return;
     try {
       await api(`/projects/${projectId}/clause-changes/bulk`, { method: 'POST', body: { ids: [...selected], status: newStatus } });
-      load();
+      load(Math.max(PAGE, changes.length - selected.size));
       reloadProject();
     } catch (err) {
       setError(err);
@@ -81,7 +119,7 @@ export function ChangesPage() {
           <label className="inline">
             <input type="checkbox" checked={selected.size === changes.length}
               onChange={(e) => setSelected(e.target.checked ? new Set(changes.map((c) => c.id)) : new Set())} />
-            Select all
+            {total > changes.length ? `Select these ${changes.length}` : 'Select all'}
           </label>
         )}
         {selected.size > 0 && status !== 'confirmed' && <button onClick={() => bulk('confirmed')}>Confirm {selected.size}</button>}
@@ -98,6 +136,9 @@ export function ChangesPage() {
       {changes?.map((c) => (
         <ChangeCard key={c.id} projectId={projectId} change={c} checked={selected.has(c.id)} onToggle={() => toggle(c.id)} onDecide={decide} />
       ))}
+      {changes && total > changes.length && (
+        <div className="more"><button className="secondary" onClick={more} disabled={loadingMore}>{loadingMore ? 'Loading…' : 'Show more'}</button><span className="muted">{changes.length} of {total}</span></div>
+      )}
     </>
   );
 }

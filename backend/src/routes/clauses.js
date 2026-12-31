@@ -96,7 +96,8 @@ clausesRouter.post('/documents/:documentId/read', async (req, res) => {
     await client.query(`UPDATE documents SET status = 'uploaded', error = NULL WHERE id = $1`, [doc.id]);
     const { rows } = await client.query(
       `INSERT INTO jobs (type, project_id, payload) VALUES ($1, $2, $3) RETURNING id, type, status`,
-      [onlyClauses ? 'split_clauses' : 'read_document', req.projectId, { document_id: doc.id }],
+      // fresh: really read it again, do not copy the pages of the same PDF in another project
+      [onlyClauses ? 'split_clauses' : 'read_document', req.projectId, { document_id: doc.id, ...(onlyClauses ? {} : { fresh: true }) }],
     );
     await logActivity(
       { userId: req.user.id, projectId: req.projectId, action: onlyClauses ? 'clauses_refound' : 'document_reread',
@@ -256,8 +257,13 @@ const CHANGE_SELECT = `
   LEFT JOIN users u ON u.id = cc.confirmed_by`;
 
 clausesRouter.get('/clause-changes', async (req, res) => {
-  const { status, agreement_type: type } = z
-    .object({ status: z.enum(['suggested', 'confirmed', 'rejected']).optional(), agreement_type: AGREEMENT_TYPE.optional() })
+  const { status, agreement_type: type, offset, limit } = z
+    .object({
+      status: z.enum(['suggested', 'confirmed', 'rejected']).optional(),
+      agreement_type: AGREEMENT_TYPE.optional(),
+      offset: z.coerce.number().int().min(0).max(100000).default(0),
+      limit: z.coerce.number().int().min(1).max(200).default(50),
+    })
     .parse(req.query);
   const params = [req.projectId];
   let where = 'a.project_id = $1';
@@ -269,13 +275,21 @@ clausesRouter.get('/clause-changes', async (req, res) => {
     params.push(type);
     where += ` AND a.type = $${params.length}`;
   }
-  const { rows } = await query(
-    `${CHANGE_SELECT} WHERE ${where}
-     ORDER BY a.type, CASE n.source WHEN 'part_2' THEN 1 ELSE 2 END, n.source_date NULLS LAST, n.document_id, n.seq, cc.id
-     LIMIT 1000`,
-    params,
-  );
-  res.json(rows);
+  // Each change carries two full clause texts, so they are sent a page at a time.
+  const [{ rows: count }, { rows: changes }] = await Promise.all([
+    query(`SELECT count(*)::int AS total FROM clause_changes cc JOIN agreements a ON a.id = cc.agreement_id WHERE ${where}`, params),
+    query(
+      // First choose the page, then fetch the long texts for those rows only.
+      `WITH chosen AS (
+         SELECT cc.id, row_number() OVER (ORDER BY a.type, CASE n.source WHEN 'part_2' THEN 1 ELSE 2 END,
+                                          n.source_date NULLS LAST, n.document_id, n.seq, cc.id) AS place
+         FROM clause_changes cc JOIN agreements a ON a.id = cc.agreement_id JOIN clauses n ON n.id = cc.new_clause_id
+         WHERE ${where} ORDER BY place LIMIT $${params.length + 1} OFFSET $${params.length + 2})
+       ${CHANGE_SELECT} JOIN chosen ON chosen.id = cc.id ORDER BY chosen.place`,
+      [...params, limit, offset],
+    ),
+  ]);
+  res.json({ total: count[0].total, changes });
 });
 
 async function getChange(projectId, changeId) {

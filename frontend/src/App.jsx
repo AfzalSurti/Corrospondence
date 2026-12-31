@@ -1,7 +1,7 @@
 // Page layout, login state and the list of pages (routes).
 import { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { Link, Navigate, NavLink, Route, Routes, useLocation, useMatch, useNavigate } from 'react-router';
-import { api, projectName } from './api.js';
+import { api, clearCache, projectName } from './api.js';
 import { DialogProvider, Icon, Loading, Stone, stoneText, useDialogs } from './components/ui.jsx';
 import { ProjectNav } from './components/ProjectNav.jsx';
 import { UploadStatus } from './components/UploadStatus.jsx';
@@ -20,6 +20,8 @@ import { LettersPage } from './pages/LettersPage.jsx';
 import { IncomingPage } from './pages/IncomingPage.jsx';
 import { LetterPage } from './pages/LetterPage.jsx';
 import { AdminAiUsagePage } from './pages/AdminAiUsagePage.jsx';
+import { AskPage } from './pages/AskPage.jsx';
+import { DeadlinesPage } from './pages/DeadlinesPage.jsx';
 
 const AuthContext = createContext(null);
 export const useAuth = () => useContext(AuthContext);
@@ -28,6 +30,7 @@ export function App() {
   const [user, setUserState] = useState(undefined); // undefined = still checking, null = logged out
   const setUser = useCallback((next) => {
     if (next) claimDrafts(next.id);
+    else clearCache();
     setUserState(next);
   }, []);
 
@@ -48,6 +51,8 @@ export function App() {
             <Route path="/projects/:projectId/edit" element={<ProjectFormPage />} />
             <Route path="/projects/:projectId/clauses" element={<ClausesPage />} />
             <Route path="/projects/:projectId/changes" element={<ChangesPage />} />
+            <Route path="/projects/:projectId/ask" element={<AskPage />} />
+            <Route path="/projects/:projectId/deadlines" element={<DeadlinesPage />} />
             <Route path="/projects/:projectId/letters" element={<LettersPage />} />
             <Route path="/projects/:projectId/letters/:letterId" element={<LetterPage />} />
             <Route path="/projects/:projectId/incoming/new" element={<IncomingPage key="new" />} />

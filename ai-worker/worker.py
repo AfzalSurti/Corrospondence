@@ -2,15 +2,17 @@
 
 The Node API never calls this program. It only adds rows to `jobs`; this worker
 picks them up, does the work and writes the result back. Work goes on whether or not anybody has
-the website open. There are two lanes, so a letter draft never waits for a long agreement:
-  reading lane   read_document, split_clauses
-  quick lane     read_attachment, draft_letter
+the website open. Jobs run in lanes, so nobody waits for somebody else's long agreement:
+  reading lane   read_document, split_clauses (one file at a time, using several processors)
+  quick lanes    read_attachment, draft_letter, answer_question (QUICK_LANES at the same time)
+PostgreSQL wakes the lanes the moment a job is added (NOTIFY); they also look every few seconds.
 
 Job types:
   read_document    PDF -> page text (OCR where needed) -> clauses -> suggested changes
   split_clauses    clauses and suggested changes again from the stored page text
   read_attachment  text of a PDF attached to an incoming letter
   draft_letter     AI draft of a reply letter (see drafting.py)
+  answer_question  answer to a question from the agreements (see questions.py)
 
 Run:  python worker.py          (keeps running, checks for work every few seconds)
       python worker.py --once   (does all waiting jobs, then stops)
@@ -35,6 +37,7 @@ import reading
 from ai import AiClient, AiError
 from clauses import CONDITION_SOURCES, split_clauses, suggest_change
 from drafting import Drafter
+from questions import answer_question
 
 log = logging.getLogger("worker")
 
@@ -56,6 +59,14 @@ def ocr_workers() -> int:
         return 1
 
 
+def quick_lanes() -> int:
+    """Short jobs at the same time (setting QUICK_LANES, else 3). They mostly wait for the AI service."""
+    try:
+        return max(1, min(10, int(os.environ.get("QUICK_LANES") or 3)))
+    except ValueError:
+        return 3
+
+
 def load_env_file(path: Path) -> None:
     """Reads KEY=value lines from .env into the environment (existing values win)."""
     if not path.exists():
@@ -75,12 +86,18 @@ def open_pdf(path: Path):
     import pymupdf  # imported here so the tests don't need it
 
     try:
-        pdf = pymupdf.open(path)
+        with reading.PDF_LOCK:
+            pdf = pymupdf.open(path)
     except pymupdf.FileDataError as error:
         raise ReadError("The PDF is damaged and cannot be opened. Upload it again") from error
     if pdf.needs_pass:
         raise ReadError("The PDF is protected by a password. Upload it without the password")
     return pdf
+
+
+def close_pdf(pdf) -> None:
+    with reading.PDF_LOCK:
+        pdf.close()
 
 
 class Worker:
@@ -94,6 +111,7 @@ class Worker:
             "split_clauses": self.split_clauses_job,
             "read_attachment": self.read_attachment,
             "draft_letter": self.draft_letter,
+            "answer_question": self.answer_question,
         }
 
     # ---------- Queue ----------
@@ -104,19 +122,29 @@ class Worker:
         False = only the others, None = any."""
         with conn.transaction():
             # Put stuck jobs back in the queue, or give up on them after MAX_ATTEMPTS.
-            conn.execute(
+            stuck = conn.execute(
                 """UPDATE jobs SET
                      status = CASE WHEN attempts >= %s THEN 'failed' ELSE 'waiting' END,
                      error = CASE WHEN attempts >= %s THEN 'Stopped too many times' ELSE error END,
                      locked_at = NULL, updated_at = now()
-                   WHERE status = 'running' AND locked_at < now() - make_interval(mins => %s)""",
+                   WHERE status = 'running' AND locked_at < now() - make_interval(mins => %s)
+                   RETURNING *""",
                 (MAX_ATTEMPTS, MAX_ATTEMPTS, STUCK_AFTER_MINUTES),
-            )
+            ).fetchall()
+            for job in stuck:
+                if job["status"] == "failed":
+                    self.on_failure(conn, job, "Stopped too many times. Try again")
+            # A draft waits until the PDFs attached to its letter have been read.
             return conn.execute(
                 """UPDATE jobs SET status = 'running', attempts = attempts + 1,
                           locked_at = now(), updated_at = now(), error = NULL
                    WHERE id = (SELECT id FROM jobs WHERE status = 'waiting'
                                  AND (%(lane)s::boolean IS NULL OR (type = ANY(%(reading)s)) = %(lane)s)
+                                 AND NOT (type = 'draft_letter' AND EXISTS (
+                                   SELECT 1 FROM letters l JOIN attachments t ON t.incoming_id = l.incoming_id
+                                     JOIN jobs r ON r.type = 'read_attachment' AND r.status IN ('waiting', 'running')
+                                      AND (r.payload->>'attachment_id')::bigint = t.id
+                                    WHERE l.id = (jobs.payload->>'letter_id')::bigint))
                                ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)
                    RETURNING *""",
                 {"lane": reading_lane, "reading": READING_JOBS},
@@ -180,6 +208,9 @@ class Worker:
             elif job["type"] == "read_attachment":
                 conn.execute("UPDATE attachments SET status = 'failed' WHERE id = %s",
                              (int(job["payload"]["attachment_id"]),))
+            elif job["type"] == "answer_question":
+                conn.execute("UPDATE questions SET status = 'failed', error = %s WHERE id = %s",
+                             (error[:2000], int(job["payload"]["question_id"])))
         except Exception:  # noqa: BLE001 - recording the failure must never crash the worker
             log.exception("Could not record failure")
 
@@ -191,13 +222,15 @@ class Worker:
                 while not self.stopping and self.run_one(conn):
                     pass
             return
-        quick = threading.Thread(target=self.run_lane, args=(False,), name="quick lane")
-        quick.start()
+        quick = [threading.Thread(target=self.run_lane, args=(False,), name=f"quick lane {i + 1}") for i in range(quick_lanes())]
+        for lane in quick:
+            lane.start()
         try:
             self.run_lane(True)
         finally:
             self.stopping = True
-            quick.join()
+            for lane in quick:
+                lane.join()
         if self.lane_error:  # let the service manager start the worker again
             raise self.lane_error
 
@@ -207,10 +240,13 @@ class Worker:
     def run_lane(self, reading_lane: bool) -> None:
         try:
             with self.connect() as conn:
+                conn.execute("LISTEN jobs")
                 while not self.stopping:
                     if not self.run_one(conn, reading_lane):
-                        time.sleep(POLL_SECONDS)
-        except Exception as error:  # e.g. the database was restarted: stop both lanes
+                        # Sleeps until a job is added, but looks again after POLL_SECONDS at the latest.
+                        for _ in conn.notifies(timeout=POLL_SECONDS, stop_after=1):
+                            pass
+        except Exception as error:  # e.g. the database was restarted: stop all lanes
             log.exception("Lane stopped")
             self.lane_error = self.lane_error or error
             self.stopping = True
@@ -241,19 +277,22 @@ class Worker:
             conn.execute("UPDATE jobs SET payload = payload || %s WHERE id = %s",
                          (Jsonb({"page_count": page_count}), job["id"]))
 
-            # Pass 1: the real text of every page (fast), to find repeated lines and stamps.
-            progress(4, f"{page_count} pages found. Looking at the text")
-            raw = [pdf[i].get_text("text") or "" for i in range(page_count)]
-            repeated = reading.find_repeated_lines(raw)
-
-            # Pass 2: save the pages that have real text. Every finished page is saved at once,
-            # so a stopped job continues from there.
+            if not job["payload"].get("fresh"):
+                self.copy_known_pages(conn, doc, page_count)
             done = {r["page_no"] for r in conn.execute(
                 "SELECT page_no FROM pages WHERE document_id = %s", (document_id,)).fetchall()}
             can_ocr = reading.tesseract_available()
             skipped_ocr = 0
             to_ocr = []
-            for i in range(page_count):
+            real_text = []
+
+            # Pass 1: the real text of every page (fast), to find repeated lines and stamps.
+            progress(4, f"{page_count} pages found. Looking at the text")
+            raw = reading.page_texts(pdf, page_count) if len(done) < page_count else []
+            repeated = reading.find_repeated_lines(raw)
+
+            # Pass 2: save the pages that have real text.
+            for i in range(len(raw)):
                 if i + 1 in done:
                     continue
                 text = reading.clean_page_text(raw[i], repeated)
@@ -262,12 +301,16 @@ class Worker:
                         to_ocr.append(i)
                         continue
                     skipped_ocr += 1
-                self.save_page(conn, document_id, i + 1, text, "pdf_text", None)
+                real_text.append((i + 1, text))
+            with conn.transaction(), conn.pipeline():
+                for page_no, text in real_text:
+                    self.save_page(conn, document_id, page_no, text, "pdf_text", None)
 
-            # Pass 3: the scanned pages, several at a time.
+            # Pass 3: the scanned pages, several at a time. Every finished page is saved at once,
+            # so a stopped job continues from there.
             self.ocr_pages(conn, pdf, document_id, to_ocr, repeated, progress)
         finally:
-            pdf.close()
+            close_pdf(pdf)
 
         progress(87, "Finding clauses")
         clause_count, change_count = self.make_clauses(conn, job, doc)
@@ -281,6 +324,20 @@ class Worker:
             message += f". {skipped_ocr} scanned pages could not be read: OCR is not installed"
         return message
 
+    def copy_known_pages(self, conn, doc: dict, page_count: int) -> None:
+        """The very same PDF was already read completely (e.g. in another project): copy its pages
+        instead of an hour of OCR. The clauses are still found again for this agreement."""
+        conn.execute(
+            """INSERT INTO pages (document_id, page_no, text, method, ocr_confidence)
+               SELECT %(doc)s, page_no, text, method, ocr_confidence FROM pages WHERE document_id = (
+                 SELECT d.id FROM documents d
+                  WHERE d.sha256 = %(sha)s AND d.id <> %(doc)s AND d.status = 'ready'
+                    AND (SELECT count(*) FROM pages p WHERE p.document_id = d.id) = %(pages)s
+                  ORDER BY d.id DESC LIMIT 1)
+               ON CONFLICT (document_id, page_no) DO NOTHING""",
+            {"doc": doc["id"], "sha": doc["sha256"], "pages": page_count},
+        )
+
     def save_page(self, conn, document_id: int, page_no: int, text: str, method: str, confidence) -> None:
         conn.execute(
             """INSERT INTO pages (document_id, page_no, text, method, ocr_confidence)
@@ -291,16 +348,21 @@ class Worker:
         )
 
     def ocr_pages(self, conn, pdf, document_id: int, page_indexes: list[int], repeated: set[str], progress) -> None:
-        """Draws each page here (the PDF library allows only one thread) and lets several
-        Tesseract programs read the pictures side by side."""
         total = len(page_indexes)
         if not total:
             return
+        progress(8, f"Reading {total} scanned pages")
+        for finished, (i, text, confidence) in enumerate(self.ocr_many(pdf, page_indexes), 1):
+            self.save_page(conn, document_id, i + 1, reading.clean_page_text(text, repeated), "ocr", confidence)
+            progress(8 + 78 * finished / total, f"Reading scanned pages: {finished} of {total}")
+
+    def ocr_many(self, pdf, page_indexes: list[int]):
+        """Draws the pages one by one (see PDF_LOCK) and lets several Tesseract programs read the
+        pictures side by side. Yields (page index, text, confidence) as each page is finished."""
         workers = ocr_workers()
         waiting = iter(page_indexes)
         running: dict = {}
         finished = 0
-        progress(8, f"Reading {total} scanned pages")
         with ThreadPoolExecutor(workers) as pool:
             while True:
                 # One picture more than workers, so none of them has to wait for the next page.
@@ -308,16 +370,16 @@ class Worker:
                     i = next(waiting, None)
                     if i is None:
                         break
-                    running[pool.submit(reading.ocr_image, reading.page_image(pdf[i]))] = i + 1
+                    with reading.PDF_LOCK:
+                        image = reading.page_image(pdf[i])
+                    running[pool.submit(reading.ocr_image, image)] = i
                 if not running:
                     break
                 for future in wait(running, return_when=FIRST_COMPLETED).done:
-                    page_no = running.pop(future)
-                    text, confidence = future.result()
-                    self.save_page(conn, document_id, page_no, reading.clean_page_text(text, repeated), "ocr", confidence)
+                    i = running.pop(future)
                     finished += 1
-                progress(8 + 78 * finished / total, f"Reading scanned pages: {finished} of {total}")
-        if finished < total:
+                    yield (i, *future.result())
+        if finished < len(page_indexes):
             raise InterruptedError("Worker is stopping; the job will continue later")
 
     def split_clauses_job(self, conn, job: dict) -> str:
@@ -337,13 +399,13 @@ class Worker:
         found = split_clauses(pages)
         with conn.transaction():
             conn.execute("DELETE FROM clauses WHERE document_id = %s AND found_by <> 'manual'", (doc["id"],))
-            for c in found:
-                conn.execute(
+            with conn.cursor() as cur:
+                cur.executemany(
                     """INSERT INTO clauses (agreement_id, document_id, source, source_date, clause_no, title,
                                             text, page_from, page_to, seq, found_by)
                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'rules')""",
-                    (doc["agreement_id"], doc["id"], c["source"], c["source_date"], c["clause_no"], c["title"],
-                     c["text"], c["page_from"], c["page_to"], c["seq"]),
+                    [(doc["agreement_id"], doc["id"], c["source"], c["source_date"], c["clause_no"], c["title"],
+                      c["text"], c["page_from"], c["page_to"], c["seq"]) for c in found],
                 )
         changes = self.suggest_changes(conn, job, doc["agreement_id"])
         return len(found), changes
@@ -360,36 +422,35 @@ class Worker:
                WHERE c.agreement_id = %s AND c.source IN ('part_2', 'corrigendum') AND c.clause_no IS NOT NULL
                  AND NOT EXISTS (SELECT 1 FROM clause_changes cc WHERE cc.new_clause_id = c.id)
                ORDER BY c.document_id, c.seq""", (agreement_id,)).fetchall()
+        suggestions = [[c, s, "rules"] for c in candidates if (s := suggest_change(c, set(part1)))]
+
+        # The AI is asked only where the wording rules found nothing: several questions at once, and
+        # before the transaction starts, so the database is never held up by a slow AI service.
         ai = AiClient(conn)
-        ai_calls = 0
-        added = 0
-        with conn.transaction():
-            for clause in candidates:
-                suggestion = suggest_change(clause, set(part1))
-                if suggestion is None:
-                    continue
-                found_by = "rules"
-                if "wording not recognised" in (suggestion["evidence"] or "") and ai.configured and ai_calls < 30:
-                    ai_calls += 1
-                    guess = self.ai_change_type(ai, job, clause)
+        unclear = [x for x in suggestions if "wording not recognised" in (x[1]["evidence"] or "")][:30]
+        if unclear and ai.configured:
+            self.set_progress(conn, job["id"], 92, f"Checking {len(unclear)} unclear changes")
+            with ThreadPoolExecutor(5) as pool:
+                for item, guess in zip(unclear, pool.map(lambda x: self.ai_change_type(ai, job, x[0]), unclear)):
                     if guess:
-                        suggestion["change_type"], suggestion["evidence"] = guess
-                        found_by = "ai"
-                conn.execute(
-                    """INSERT INTO clause_changes (agreement_id, old_clause_id, new_clause_id, target_clause_no,
-                                                   change_type, status, evidence, found_by)
-                       VALUES (%s, %s, %s, %s, %s, 'suggested', %s, %s)""",
-                    (agreement_id, part1.get(suggestion["target_clause_no"]), clause["id"],
-                     suggestion["target_clause_no"], suggestion["change_type"], suggestion["evidence"], found_by),
-                )
-                added += 1
-            for number, clause_id in part1.items():
-                conn.execute(
-                    """UPDATE clause_changes SET old_clause_id = %s
-                       WHERE agreement_id = %s AND target_clause_no = %s AND old_clause_id IS NULL""",
-                    (clause_id, agreement_id, number),
-                )
-        return added
+                        item[1]["change_type"], item[1]["evidence"] = guess
+                        item[2] = "ai"
+
+        with conn.transaction(), conn.cursor() as cur:
+            cur.executemany(
+                """INSERT INTO clause_changes (agreement_id, old_clause_id, new_clause_id, target_clause_no,
+                                               change_type, status, evidence, found_by)
+                   VALUES (%s, %s, %s, %s, %s, 'suggested', %s, %s)""",
+                [(agreement_id, part1.get(s["target_clause_no"]), c["id"], s["target_clause_no"], s["change_type"],
+                  s["evidence"], found_by) for c, s, found_by in suggestions],
+            )
+            cur.execute(
+                """UPDATE clause_changes cc SET old_clause_id = p.id
+                     FROM unnest(%s::text[], %s::bigint[]) AS p (clause_no, id)
+                    WHERE cc.agreement_id = %s AND cc.target_clause_no = p.clause_no AND cc.old_clause_id IS NULL""",
+                (list(part1), list(part1.values()), agreement_id),
+            )
+        return len(suggestions)
 
     def ai_change_type(self, ai: AiClient, job: dict, clause: dict) -> tuple[str, str] | None:
         """AI fallback, used only where the wording rules found nothing."""
@@ -417,18 +478,16 @@ class Worker:
         if row is None:
             return "Attachment was deleted"
         pdf = open_pdf(self.safe_path(row["storage_path"]))
-        texts = []
         try:
-            raw = [pdf[i].get_text("text") or "" for i in range(min(pdf.page_count, MAX_ATTACHMENT_PAGES))]
+            raw = reading.page_texts(pdf, min(pdf.page_count, MAX_ATTACHMENT_PAGES))
             repeated = reading.find_repeated_lines(raw)
-            for i, page_text in enumerate(raw):
-                self.set_progress(conn, job["id"], 100 * i / max(1, len(raw)), f"Reading page {i + 1}")
-                text = reading.clean_page_text(page_text, repeated)
-                if reading.needs_ocr(text) and reading.tesseract_available():
-                    text, _ = reading.ocr_image(reading.page_image(pdf[i]))
-                texts.append(text)
+            texts = [reading.clean_page_text(text, repeated) for text in raw]
+            to_ocr = [i for i, text in enumerate(texts) if reading.needs_ocr(text)] if reading.tesseract_available() else []
+            for finished, (i, text, _) in enumerate(self.ocr_many(pdf, to_ocr), 1):
+                texts[i] = text
+                self.set_progress(conn, job["id"], 100 * finished / len(to_ocr), f"Reading page {finished} of {len(to_ocr)}")
         finally:
-            pdf.close()
+            close_pdf(pdf)
         conn.execute("UPDATE attachments SET text = %s, status = 'ready' WHERE id = %s",
                      ("\n\n".join(texts).strip(), attachment_id))
         return f"{len(texts)} pages read"
@@ -438,6 +497,11 @@ class Worker:
     def draft_letter(self, conn, job: dict) -> str:
         drafter = Drafter(conn, AiClient(conn), lambda pct, msg: self.set_progress(conn, job["id"], pct, msg))
         return drafter.run(job)
+
+    # ---------- answer_question ----------
+
+    def answer_question(self, conn, job: dict) -> str:
+        return answer_question(conn, AiClient(conn), job, lambda pct, msg: self.set_progress(conn, job["id"], pct, msg))
 
 
 def main() -> None:

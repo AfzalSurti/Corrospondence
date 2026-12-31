@@ -11,12 +11,15 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import threading
 from collections import Counter
 
 # A page needs OCR when, after cleaning, it has fewer letters than this.
 MIN_LETTERS_FOR_TEXT = 60
 OCR_DPI = 300
 OCR_TIMEOUT_SECONDS = 180
+# The PDF library (MuPDF) must never be used by two threads at once, not even for different files.
+PDF_LOCK = threading.RLock()
 
 SIGNATURE_PATTERNS = [
     re.compile(r"digitally\s+signed\s+by.*", re.I),
@@ -72,7 +75,17 @@ def tesseract_available() -> bool:
 def page_image(page) -> bytes:
     """Draws a PDF page for OCR. PNM is not compressed: the same picture as a PNG,
     made much faster. It does not say its resolution, so ocr_image must tell Tesseract."""
-    return page.get_pixmap(dpi=OCR_DPI).tobytes("pnm")
+    with PDF_LOCK:
+        return page.get_pixmap(dpi=OCR_DPI).tobytes("pnm")
+
+
+def page_texts(pdf, count: int) -> list[str]:
+    """The real text of the first pages. The lock is free between pages, so nobody waits long."""
+    texts = []
+    for i in range(count):
+        with PDF_LOCK:
+            texts.append(pdf[i].get_text("text") or "")
+    return texts
 
 
 def ocr_image(image: bytes, lang: str = "eng") -> tuple[str, float | None]:

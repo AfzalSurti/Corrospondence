@@ -1,39 +1,33 @@
 // Letters of a project: letters received (to reply to) and our letter register.
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { LETTER_STATUS_TEXT, PARTY_TEXT, api, formatDate } from '../api.js';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
 import { Empty, Icon, Loading, PageHead } from '../components/ui.jsx';
+import { useApi } from '../hooks.js';
+
+const STEP = 50; // rows shown at first, and added by "Show more"
 
 export function LettersPage() {
   const { projectId } = useParams();
   const navigate = useNavigate();
   const base = `/projects/${projectId}`;
-  const [letters, setLetters] = useState(null);
-  const [incoming, setIncoming] = useState(null);
   const [status, setStatus] = useState('');
   const [q, setQ] = useState('');
-  const [error, setError] = useState(null);
+  const [searched, setSearched] = useState('');
+  const [actionError, setError] = useState(null);
+  const [rowsIn, setRowsIn] = useState(STEP);
+  const [rowsOut, setRowsOut] = useState(STEP);
 
   // The register follows the search box, shortly after typing stops.
-  const load = useCallback(() => {
-    const params = new URLSearchParams();
-    if (status) params.set('status', status);
-    if (q.trim()) params.set('q', q.trim());
-    return api(`/projects/${projectId}/letters?${params}`);
-  }, [projectId, status, q]);
   useEffect(() => {
-    let current = true;
-    const id = setTimeout(() => load().then((rows) => current && setLetters(rows)).catch((err) => current && setError(err)), q ? 300 : 0);
-    return () => {
-      current = false;
-      clearTimeout(id);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [load]);
-  useEffect(() => {
-    api(`/projects/${projectId}/incoming`).then(setIncoming).catch(setError);
-  }, [projectId]);
+    const id = setTimeout(() => setSearched(q.trim()), 300);
+    return () => clearTimeout(id);
+  }, [q]);
+  const params = new URLSearchParams({ ...(status && { status }), ...(searched && { q: searched }) }).toString();
+  const [letters, , lettersError] = useApi(`/projects/${projectId}/letters${params && `?${params}`}`, { keep: true });
+  const [incoming, , incomingError] = useApi(`/projects/${projectId}/incoming`);
+  const error = actionError ?? lettersError ?? incomingError;
 
   async function newLetter() {
     try {
@@ -68,7 +62,7 @@ export function LettersPage() {
           <table>
             <thead><tr><th>Subject</th><th>From</th><th>Received</th><th>Reply</th></tr></thead>
             <tbody>
-              {incoming.map((i) => (
+              {incoming.slice(0, rowsIn).map((i) => (
                 <tr key={i.id}>
                   <td className="main">
                     <Link to={`${base}/incoming/${i.id}`}>{i.subject || 'No subject'}</Link>
@@ -86,6 +80,7 @@ export function LettersPage() {
             </tbody>
           </table>
         )}
+        <ShowMore shown={rowsIn} total={incoming?.length} onMore={() => setRowsIn(rowsIn + STEP)} />
       </section>
 
       <section className="card flush">
@@ -110,7 +105,7 @@ export function LettersPage() {
           <table>
             <thead><tr><th>Subject</th><th>Letter no.</th><th>To</th><th>Date</th><th>Status</th></tr></thead>
             <tbody>
-              {letters.map((l) => (
+              {letters.slice(0, rowsOut).map((l) => (
                 <tr key={l.id}>
                   <td className="main">
                     <Link to={`${base}/letters/${l.id}`}>{l.subject || 'No subject yet'}</Link>
@@ -132,7 +127,13 @@ export function LettersPage() {
             </tbody>
           </table>
         )}
+        <ShowMore shown={rowsOut} total={letters?.length} onMore={() => setRowsOut(rowsOut + STEP)} />
       </section>
     </>
   );
+}
+
+function ShowMore({ shown, total, onMore }) {
+  if (!(total > shown)) return null;
+  return <div className="more"><button className="secondary" onClick={onMore}>Show more</button><span className="muted">{shown} of {total}</span></div>;
 }

@@ -58,7 +58,7 @@ export function LetterPage() {
       setDirty(false);
       reloadProject();
     }
-  }, drafting, 3000);
+  }, drafting, 1500);
 
   useUnsavedWarning(dirty);
   useKeepDraft(draftName, letter ? JSON.stringify(toForm(letter)) : undefined, form, dirty);
@@ -247,6 +247,19 @@ export function LetterPage() {
               <Link to={`/projects/${projectId}/incoming/${letter.incoming.id}`}>{letter.incoming.subject || 'Received letter'}</Link>
               <div className="muted small" style={{ marginBottom: 10 }}>{[PARTY_TEXT[letter.incoming.from_party], letter.incoming.reference_no, formatDate(letter.incoming.letter_date)].filter(Boolean).join(' · ')}</div>
               {letter.incoming.body && <details><summary>Read it here</summary><div className="clause-text">{letter.incoming.body}</div></details>}
+            </section>
+          )}
+          {letter.related.length > 0 && (
+            <section className="card">
+              <h2>Earlier letters considered</h2>
+              <ul className="plain-list">
+                {letter.related.map((r) => (
+                  <li key={`${r.kind}${r.id}`}>
+                    <Link to={`/projects/${projectId}/${r.kind === 'ours' ? 'letters' : 'incoming'}/${r.id}`}>{r.subject || 'No subject'}</Link>
+                    <div className="muted small">{r.label}</div>
+                  </li>
+                ))}
+              </ul>
             </section>
           )}
           {letter.clauses.length > 0 && (

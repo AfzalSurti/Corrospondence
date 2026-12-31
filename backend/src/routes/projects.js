@@ -8,6 +8,7 @@ import { config } from '../config.js';
 import { forbidden } from '../lib/errors.js';
 import { logActivity } from '../lib/activity.js';
 import { loadProject } from '../middleware/auth.js';
+import { TODAY_SQL } from './deadlines.js';
 
 export const projectsRouter = Router();
 
@@ -197,7 +198,10 @@ export async function getProject(projectId, user) {
          (SELECT count(*)::int FROM clauses c JOIN agreements a ON a.id = c.agreement_id WHERE a.project_id = $1) AS clauses,
          (SELECT count(*)::int FROM incoming WHERE project_id = $1) AS incoming,
          (SELECT count(*)::int FROM letters WHERE project_id = $1 AND status <> 'issued') AS open_letters,
-         (SELECT count(*)::int FROM letters WHERE project_id = $1 AND status = 'issued') AS issued_letters`,
+         (SELECT count(*)::int FROM letters WHERE project_id = $1 AND status = 'issued') AS issued_letters,
+         -- Deadlines that need somebody now: late, due within 7 days, or a suggestion to confirm.
+         (SELECT count(*)::int FROM deadlines WHERE project_id = $1
+           AND (status = 'suggested' OR (status = 'open' AND due_date <= ${TODAY_SQL} + 7))) AS deadlines`,
       [projectId],
     ),
   ]);

@@ -327,6 +327,21 @@ details summary { cursor: pointer; font-weight: 600; }
 details[open] summary { margin-bottom: 12px; }
 details .clause-text { max-height: 360px; overflow: auto; margin-bottom: 12px; font-size: 1rem; }
 
+.more { display: flex; align-items: center; justify-content: center; gap: 14px; padding: 16px; }
+.deadline-list { list-style: none; padding: 0; margin-top: 12px; }
+.deadline-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px 20px; flex-wrap: wrap; padding: 14px 0; border-top: 1px solid var(--line); }
+.deadline-list li > div:first-child { flex: 1 1 320px; overflow-wrap: anywhere; }
+.deadline-list li:last-child { padding-bottom: 0; }
+.deadline-list.compact { margin-top: 0; }
+.deadline-list.compact li { flex-wrap: nowrap; padding: 10px 0; }
+.deadline-list.compact li > div:first-child { flex-basis: 0; }
+.answer .card-head { flex-wrap: nowrap; align-items: flex-start; margin-bottom: 10px; }
+.answer-text { white-space: pre-wrap; font-size: 1.0625rem; max-width: 76ch; margin: 8px 0 16px; overflow-wrap: anywhere; }
+.answer .plain-list { margin-bottom: 14px; border-top: 1px solid var(--line); padding-top: 12px; }
+.waiting { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+.examples { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 8px; }
+.examples button { white-space: normal; }
+
 .figures { display: flex; flex-wrap: wrap; gap: 12px 48px; margin-bottom: 24px; }
 .figures strong { display: block; font: 750 2rem/1.15 var(--head); }
 
@@ -367,7 +382,7 @@ details .clause-text { max-height: 360px; overflow: auto; margin-bottom: 12px; f
   .page-head > .page-title { padding-right: 44px; }
   .page-head .menu { position: absolute; right: -8px; top: -6px; }
   .page-head .button, .page-head .actions button:not(.icon-button):not(.menu-list button) { padding-inline: 12px; }
-  .phone-nav .project-nav { width: 100%; padding: 0 4px; justify-content: space-between; }
+  .phone-nav .project-nav { padding: 0 4px; }
   .phone-nav a { padding: 0 8px; font-size: 0.9rem; gap: 4px; }
   .phone-nav .count { min-width: 20px; padding: 0 5px; line-height: 19px; }
   h1 { font-size: 1.45rem; }

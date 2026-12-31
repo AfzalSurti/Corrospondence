@@ -8,6 +8,31 @@ export class ApiError extends Error {
   }
 }
 
+// The last answers, so a screen opened again shows at once while the fresh data is loading.
+// Only in memory. Emptied by every change and at log-out, so nobody sees another person's data.
+const cache = new Map();
+let cacheAge = 0;
+export const cached = (path) => cache.get(path) ?? null;
+export function clearCache() {
+  cache.clear();
+  cacheAge += 1;
+}
+export async function apiCached(path) {
+  const age = cacheAge;
+  try {
+    const data = await api(path);
+    if (age === cacheAge) {
+      cache.delete(path); // put it last: the oldest answers are dropped first
+      cache.set(path, data);
+      if (cache.size > 40) cache.delete(cache.keys().next().value);
+    }
+    return data;
+  } catch (error) {
+    if (error.status) cache.delete(path); // e.g. deleted, or no permission any more
+    throw error;
+  }
+}
+
 export async function api(path, { method = 'GET', body, raw } = {}) {
   const headers = { 'X-Requested-With': 'ae-app' }; // the server refuses change requests without it
   let payload;
@@ -20,6 +45,7 @@ export async function api(path, { method = 'GET', body, raw } = {}) {
   }
   const res = await fetch(`/api${path}`, { method, headers, body: payload, credentials: 'same-origin' });
   const data = res.headers.get('content-type')?.includes('application/json') ? await res.json() : null;
+  if (method !== 'GET' && !raw) clearCache();
   if (!res.ok) throw new ApiError(res.status, data);
   return data;
 }
@@ -48,6 +74,7 @@ export function uploadAttachment(projectId, incomingId, file) {
   }).then(async (res) => {
     const data = res.headers.get('content-type')?.includes('application/json') ? await res.json() : null;
     if (!res.ok) throw new ApiError(res.status, data);
+    clearCache();
     return data;
   });
 }

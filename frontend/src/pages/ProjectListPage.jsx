@@ -1,19 +1,18 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Link } from 'react-router';
-import { api, formatDateTime, projectName } from '../api.js';
+import { formatDate, formatDateTime, projectName } from '../api.js';
 import { useAuth } from '../App.jsx';
+import { DueBadge, daysLeft } from '../components/Deadlines.jsx';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
 import { Empty, Icon, Loading, PageHead, Stone, stoneText } from '../components/ui.jsx';
+import { useApi } from '../hooks.js';
 
 export function ProjectListPage() {
   const { user } = useAuth();
-  const [projects, setProjects] = useState(null);
+  const [projects, , error] = useApi('/projects');
+  const [deadlines] = useApi('/deadlines');
   const [q, setQ] = useState('');
-  const [error, setError] = useState(null);
-
-  useEffect(() => {
-    api('/projects').then(setProjects).catch(setError);
-  }, []);
+  const late = deadlines?.filter((d) => daysLeft(d.due_date) < 0).length;
 
   const words = q.trim().toLowerCase().split(/\s+/);
   const shown = projects?.filter((p) => {
@@ -28,6 +27,26 @@ export function ProjectListPage() {
       </PageHead>
       <ErrorMessage error={error} />
       {!projects && !error && <Loading />}
+      {deadlines?.length > 0 && (
+        <section className="card">
+          <div className="card-head">
+            <h2>Due soon</h2>
+            {late > 0 && <span className="status bad">{late} late</span>}
+          </div>
+          <ul className="deadline-list compact">
+            {deadlines.slice(0, 6).map((d) => (
+              <li key={d.id}>
+                <div>
+                  <Link to={d.incoming_id ? `/projects/${d.project_id}/incoming/${d.incoming_id}` : `/projects/${d.project_id}/deadlines`}>{d.title}</Link>
+                  <div className="meta"><span>{d.project_name}</span><span>{formatDate(d.due_date)}</span></div>
+                </div>
+                <DueBadge date={d.due_date} />
+              </li>
+            ))}
+          </ul>
+          {deadlines.length > 6 && <p className="muted small">{deadlines.length - 6} more within 14 days. Open a project to see its deadlines.</p>}
+        </section>
+      )}
       {projects?.length === 0 && (
         <div className="card">
           <Empty icon="folder" title="No projects yet" action={<Link className="button" to="/projects/new">Create your first project</Link>}>

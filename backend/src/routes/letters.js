@@ -41,7 +41,8 @@ const incomingSchema = z.object({
 async function getIncoming(projectId, incomingId) {
   const { rows } = await query('SELECT * FROM incoming WHERE id = $1 AND project_id = $2', [incomingId, projectId]);
   if (!rows[0]) throw notFound('Incoming letter not found');
-  return rows[0];
+  const { search_index: _, ...incoming } = rows[0]; // the search column is for the database only
+  return incoming;
 }
 
 lettersRouter.get('/incoming', async (req, res) => {
@@ -460,6 +461,12 @@ lettersRouter.post('/letters/:letterId/issue', async (req, res) => {
               issued_by = $3, issued_at = now(), updated_at = now() WHERE id = $4`,
       [letterNo, body.letter_date ?? null, req.user.id, letterId],
     );
+    if (letter.incoming_id) {
+      // "Reply by" dates are met by issuing the reply; other deadlines are closed by a person.
+      await client.query(
+        `UPDATE deadlines SET status = 'done', closed_by = $1, closed_at = now()
+         WHERE incoming_id = $2 AND kind = 'reply' AND status = 'open'`, [req.user.id, letter.incoming_id]);
+    }
     await logActivity({ userId: req.user.id, projectId: req.projectId, action: 'letter_issued', details: { letter_id: letterId, letter_no: letterNo } }, client);
   });
   res.json(await letterDetails(req.projectId, letterId));

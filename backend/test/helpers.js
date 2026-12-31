@@ -44,7 +44,7 @@ export async function startTestServer() {
   async function stop() {
     await db.pool.end();
     await pg.stop();
-    await fs.rm(tmp, { recursive: true, force: true });
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); // Windows frees the files a little later
   }
 
   return { app: createApp(), db, addUser, stop, storageDir: process.env.FILE_STORAGE_DIR };

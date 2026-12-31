@@ -12,6 +12,8 @@ import { projectsRouter } from './routes/projects.js';
 import { documentsRouter } from './routes/documents.js';
 import { clausesRouter } from './routes/clauses.js';
 import { lettersRouter } from './routes/letters.js';
+import { allDeadlinesRouter, deadlinesRouter } from './routes/deadlines.js';
+import { questionsRouter } from './routes/questions.js';
 import { loadProject, requireAppHeader, requireLogin } from './middleware/auth.js';
 
 export function createApp() {
@@ -46,10 +48,11 @@ export function createApp() {
   api.get('/health', (req, res) => res.json({ ok: true }));
   api.use('/', authRouter);
   api.use('/admin', adminRouter);
+  api.use('/deadlines', requireLogin, allDeadlinesRouter);
   api.use('/projects', requireLogin, projectsRouter);
   // Everything inside a project passes the permission check once.
   const inProject = express.Router({ mergeParams: true });
-  inProject.use(documentsRouter, clausesRouter, lettersRouter);
+  inProject.use(documentsRouter, clausesRouter, lettersRouter, deadlinesRouter, questionsRouter);
   api.use('/projects/:projectId', requireLogin, loadProject, inProject);
   app.use('/api', api);
 

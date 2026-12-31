@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Puts the latest code from GitHub live. Run on the server as appuser:
 #   /var/www/correspondence/deploy/update.sh
-# Needs sudo only for the two services (their settings and restarting them).
+# Needs sudo only for the two services and this site's nginx settings.
 set -euo pipefail
 APP=/var/www/correspondence
 cd "$APP"
 
+before=$(git rev-parse HEAD:deploy/update.sh)
 git pull --ff-only
+# This script itself was updated: start again with the new one.
+[ "$before" = "$(git rev-parse HEAD:deploy/update.sh)" ] || exec "$APP/deploy/update.sh"
 (cd backend && npm ci --omit=dev && node --env-file=.env src/migrate.js)
 (cd ai-worker && .venv/bin/pip install -q -r requirements.txt)
 (cd frontend && npm ci && npm run build)
@@ -20,6 +23,22 @@ done
 sudo systemctl restart ae-api
 # The worker finishes its current page first, then picks the job up again after restart.
 sudo systemctl restart ae-worker
+
+# Compression for this site. certbot has changed the live nginx file, so only one line is added to it.
+# If nginx does not accept the result, the old file is put back and the site goes on as before.
+SITE=/etc/nginx/sites-available/correspondence
+SNIPPET=/etc/nginx/snippets/ae-speed.conf
+if [ -f "$SITE" ] && { ! cmp -s deploy/nginx-speed.conf "$SNIPPET" || ! grep -q ae-speed.conf "$SITE"; }; then
+  sudo cp "$SITE" /etc/nginx/ae-correspondence.old
+  sudo cp deploy/nginx-speed.conf "$SNIPPET"
+  grep -q ae-speed.conf "$SITE" || sudo sed -i '/^ *client_max_body_size/a\    include /etc/nginx/snippets/ae-speed.conf;' "$SITE"
+  if sudo nginx -t; then
+    sudo systemctl reload nginx
+  else
+    sudo cp /etc/nginx/ae-correspondence.old "$SITE"
+    echo "nginx settings were NOT changed (see the message above); the site goes on without compression" >&2
+  fi
+fi
 sleep 2
 curl -fsS http://127.0.0.1:4600/api/health && echo " API is up"
 systemctl is-active ae-worker

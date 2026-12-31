@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { api } from './api.js';
+import { apiCached, cached } from './api.js';
 
 // Calls fn every `ms` milliseconds while `active` is true (e.g. while a job is running).
 export function usePoll(fn, active, ms = 3000) {
@@ -12,24 +12,39 @@ export function usePoll(fn, active, ms = 3000) {
   }, [active, ms]);
 }
 
+// Loads data for a screen: const [data, reload, error] = useApi('/projects').
+// data is null until the first answer; a screen seen before shows its last data at once and
+// then the fresh data. keep: while the path changes (e.g. a search), go on showing the old rows.
+export function useApi(path, { keep = false } = {}) {
+  const [state, setState] = useState({ path: null, data: null, error: null });
+  const asked = useRef(0);
+  const shown = useRef(0);
+  const reload = useCallback(() => {
+    const mine = ++asked.current;
+    const isNews = () => { // an older, slower answer must not replace a newer one
+      if (mine <= shown.current) return false;
+      shown.current = mine;
+      return true;
+    };
+    if (!path) return Promise.resolve();
+    return apiCached(path)
+      .then((data) => isNews() && setState({ path, data, error: null }))
+      .catch((error) => isNews() && setState((s) => ({ path, data: s.path === path ? s.data : cached(path), error })));
+  }, [path]);
+  useEffect(() => {
+    reload();
+    return () => { shown.current = asked.current; }; // answers for the old path are ignored
+  }, [reload]);
+  const own = state.path === path;
+  const data = own ? state.data : (path && cached(path)) ?? (keep ? state.data : null);
+  return [data, reload, own ? state.error : null];
+}
+
 // The open project is loaded once by the layout and shared with the side bar and the screens.
 export const ProjectContext = createContext([null, () => {}, null]);
 export const useProject = () => useContext(ProjectContext);
 
-export function useLoadProject(projectId) {
-  const [state, setState] = useState({ id: null, project: null, error: null });
-  const reload = useCallback(() => {
-    if (!projectId) return;
-    api(`/projects/${projectId}`)
-      .then((project) => setState({ id: projectId, project, error: null }))
-      .catch((error) => setState((s) => ({ id: projectId, project: s.id === projectId ? s.project : null, error })));
-  }, [projectId]);
-  useEffect(() => {
-    reload();
-  }, [reload]);
-  const current = state.id === projectId; // never show the previous project's data
-  return [current ? state.project : null, reload, current ? state.error : null];
-}
+export const useLoadProject = (projectId) => useApi(projectId ? `/projects/${projectId}` : null);
 
 // Asks before the browser tab is closed while there are unsaved changes.
 export function useUnsavedWarning(dirty) {

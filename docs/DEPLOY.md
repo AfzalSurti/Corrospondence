@@ -24,7 +24,8 @@ Push to GitHub, then on the server as `appuser`:
 /var/www/correspondence/deploy/update.sh
 ```
 
-It pulls, installs packages, applies new database migrations, builds the website and restarts
+It pulls, installs packages, applies new database migrations, builds the website, turns on compression for
+this nginx site (the old file is kept as `/etc/nginx/ae-correspondence.old`) and restarts
 both services. A reading job in progress continues after the restart.
 
 ## Using your own domain (e.g. correspondence.geoapp.in)

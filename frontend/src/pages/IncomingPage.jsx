@@ -2,9 +2,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { AGREEMENT_TYPES, LETTER_STATUS_TEXT, api, formatBytes, today, uploadAttachment } from '../api.js';
+import { ReplyBy } from '../components/Deadlines.jsx';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
 import { Icon, Loading, Menu, PageHead, useDialogs } from '../components/ui.jsx';
-import { clearDraft, readDraft, useKeepDraft, useProject, usePoll, useUnsavedWarning } from '../hooks.js';
+import { clearDraft, readDraft, useApi, useKeepDraft, useProject, usePoll, useUnsavedWarning } from '../hooks.js';
 
 const emptyForm = () => ({
   from_party: 'contractor', sender_name: '', reference_no: '', letter_date: '', received_date: today(),
@@ -22,6 +23,7 @@ export function IncomingPage() {
   const [form, setForm] = useState(() => (isNew ? readDraft(draftName, 'new') ?? emptyForm() : null));
   const [incoming, setIncoming] = useState(null);
   const [files, setFiles] = useState([]);
+  const [deadlines, reloadDeadlines] = useApi(isNew ? null : `/projects/${projectId}/deadlines?incoming_id=${incomingId}`);
   const [instructions, setInstructions] = useState('');
   const [saving, setSaving] = useState(false);
   const [drafting, setDrafting] = useState(false);
@@ -110,7 +112,7 @@ export function IncomingPage() {
   }
 
   async function removeIncoming() {
-    if (!(await confirm({ title: 'Delete this received letter?', text: 'Its attachments are deleted too. Replies stay but lose the link.', action: 'Delete', danger: true }))) return;
+    if (!(await confirm({ title: 'Delete this received letter?', text: 'Its attachments and deadlines are deleted too. Replies stay but lose the link.', action: 'Delete', danger: true }))) return;
     try {
       await api(`/projects/${projectId}/incoming/${incomingId}`, { method: 'DELETE' });
       navigate(`/projects/${projectId}/letters`);
@@ -210,7 +212,10 @@ export function IncomingPage() {
             {dirty && <button type="button" className="link" onClick={discard}>Discard</button>}
           </div>
         </form>
-        <div className="side">{reply}</div>
+        <div className="side">
+          {reply}
+          {incoming && deadlines && <ReplyBy projectId={projectId} incoming={incoming} deadlines={deadlines} onChange={() => { reloadDeadlines(); reloadProject(); }} />}
+        </div>
       </div>
     </>
   );
