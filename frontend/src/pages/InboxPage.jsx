@@ -145,7 +145,8 @@ function Email({ projectId, accountId, box, uidValidity, row, onClose }) {
   const [, reloadProject] = useProject();
   const [mail, setMail] = useState(null);
   const [parts, setParts] = useState(new Set());
-  const [party, setParty] = useState('');
+  const [facts, setFacts] = useState({ from_party: '', reference_no: '', letter_date: '', received_date: '' });
+  const [instructions, setInstructions] = useState('');
   const [busy, setBusy] = useState(null); // 'import' or 'draft'
   const [error, setError] = useState(null);
 
@@ -155,7 +156,7 @@ function Email({ projectId, accountId, box, uidValidity, row, onClose }) {
       .then((m) => {
         if (!current) return;
         setMail(m);
-        setParty(m.from_party ?? '');
+        setFacts({ from_party: m.from_party ?? '', reference_no: m.reference_no ?? '', letter_date: m.letter_date ?? '', received_date: m.received_date ?? '' });
         setParts(new Set(m.files.filter((f) => f.readable && !f.too_big && !f.inline).map((f) => f.part)));
       })
       .catch((err) => current && setError(err));
@@ -167,12 +168,12 @@ function Email({ projectId, accountId, box, uidValidity, row, onClose }) {
     setError(null);
     let id;
     try {
-      const res = await api(`/projects/${projectId}/mail/messages/${row.uid}/import`, { method: 'POST', body: { account_id: accountId, box, uid_validity: uidValidity, parts: [...parts], from_party: party || null } });
+      const res = await api(`/projects/${projectId}/mail/messages/${row.uid}/import`, { method: 'POST', body: { account_id: accountId, box, uid_validity: uidValidity, parts: [...parts], ...facts, from_party: facts.from_party || null } });
       id = res.id;
       reloadProject();
       if (res.skipped.length) toast(`Not brought in, open in Gmail: ${res.skipped.join(', ')}`);
       if (draft && !res.already) {
-        const letter = await api(`/projects/${projectId}/letters`, { method: 'POST', body: { incoming_id: id } });
+        const letter = await api(`/projects/${projectId}/letters`, { method: 'POST', body: { incoming_id: id, instructions: instructions.trim() || null } });
         return navigate(`/projects/${projectId}/letters/${letter.id}`);
       }
       return navigate(`/projects/${projectId}/incoming/${id}`);
@@ -188,6 +189,8 @@ function Email({ projectId, accountId, box, uidValidity, row, onClose }) {
     if (!n.delete(part)) n.add(part);
     return n;
   });
+  const set = (k) => (e) => setFacts({ ...facts, [k]: e.target.value });
+  const party = facts.from_party;
   const already = mail?.incoming_id ?? row.incoming_id;
   return (
     <Modal wide title={row.subject || 'No subject'} onClose={onClose}>
@@ -212,13 +215,24 @@ function Email({ projectId, accountId, box, uidValidity, row, onClose }) {
             </fieldset>
           )}
           {!already && (
-            <label className="from-party">This letter is from
-              <select value={party} onChange={(e) => setParty(e.target.value)}>
-                {!party && <option value="">Choose</option>}
-                {Object.entries(PARTY_TEXT).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-              </select>
-              {!party && <span className="hint">Needed for a draft reply. Enter their email under “Edit details” and it is filled in next time.</span>}
-            </label>
+            <>
+              <div className="grid letter-facts">
+                <label>This letter is from
+                  <select value={party} onChange={set('from_party')}>
+                    {!party && <option value="">Choose</option>}
+                    {Object.entries(PARTY_TEXT).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+                  </select>
+                </label>
+                <label>Their letter number<input value={facts.reference_no} onChange={set('reference_no')} placeholder={mail.files.length ? 'From the files' : ''} /></label>
+                <label>Their letter date<input type="date" value={facts.letter_date} onChange={set('letter_date')} /></label>
+                <label>Received on<input type="date" value={facts.received_date} onChange={set('received_date')} /></label>
+              </div>
+              <label>Your instructions for the reply (optional)
+                <textarea rows="3" maxLength={4000} value={instructions} onChange={(e) => setInstructions(e.target.value)}
+                  placeholder="e.g. Agree to the revised estimate, but ask for the site measurements within 7 days" />
+              </label>
+              {!party && <p className="hint">Choose who the letter is from to draft a reply. Enter their email under “Edit details” and it is filled in next time.</p>}
+            </>
           )}
           {already ? (
             <div className="actions end"><span className="muted">This email is already in this project.</span><Link className="button" to={`/projects/${projectId}/incoming/${already}`}>Open the letter</Link></div>

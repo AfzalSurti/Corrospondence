@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { PARTY_TEXT, api, formatDate, formatDateTime, pdfPageLink, today } from '../api.js';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
+import { LetterChat } from '../components/LetterChat.jsx';
 import { SendLetter } from '../components/SendLetter.jsx';
 import { Icon, Loading, Menu, Modal, PageHead, Progress, useDialogs } from '../components/ui.jsx';
 import { readDraft, useKeepDraft, useProject, usePoll, useUnsavedWarning } from '../hooks.js';
@@ -60,6 +61,43 @@ export function LetterPage() {
       reloadProject();
     }
   }, drafting, 1500);
+
+  // The AI chat: a finished change brings new text, a finished answer leaves the form alone.
+  const waiting = letter?.messages.find((m) => m.status === 'waiting');
+  const changing = waiting?.kind === 'change';
+  usePoll(async () => {
+    const row = await load({ keepForm: true });
+    if (row && changing && !row.messages.some((m) => m.status === 'waiting')) {
+      setForm(toForm(row));
+      setDirty(false);
+    }
+  }, Boolean(waiting) && !drafting, 1500);
+
+  // Returns true when the message is on its way. A change works on the saved letter, so save first.
+  async function tellAi(kind, message) {
+    setError(null);
+    if (kind === 'change' && dirty && !(await save({ quiet: true }))) return false;
+    try {
+      setLetter(await api(`/projects/${projectId}/letters/${letterId}/messages`, { method: 'POST', body: { kind, message } }));
+      return true;
+    } catch (err) {
+      setError(err);
+      return false;
+    }
+  }
+  async function restore(versionNo, undo) {
+    if (dirty && !(await confirm({ title: 'Lose your unsaved changes?', text: `The letter goes back to version ${versionNo}. What you typed since the last save is lost.`, action: 'Continue', danger: true }))) return;
+    setError(null);
+    try {
+      const row = await api(`/projects/${projectId}/letters/${letterId}/versions/${versionNo}/restore`, { method: 'POST', body: {} });
+      setLetter(row);
+      setForm(toForm(row));
+      setDirty(false);
+      toast(undo ? 'The change is undone' : `Version ${versionNo} is back`);
+    } catch (err) {
+      setError(err);
+    }
+  }
 
   useUnsavedWarning(dirty);
   useKeepDraft(draftName, letter ? JSON.stringify(toForm(letter)) : undefined, form, dirty);
@@ -147,7 +185,8 @@ export function LetterPage() {
   const locked = letter.status === 'issued';
   const blanks = (form.body.match(/\[_+\]/g) || []).length;
   const stage = ['draft', 'approved', 'issued'].indexOf(letter.status);
-  const off = locked || drafting; // an unfinished AI draft would overwrite what is typed
+  const busy = drafting || changing; // the AI's text would overwrite what is typed
+  const off = locked || busy;
 
   return (
     <>
@@ -221,10 +260,10 @@ export function LetterPage() {
 
           {!locked && (
             <div className="save-bar">
-              <button className="secondary" onClick={() => save()} disabled={!dirty || drafting}>Save</button>
+              <button className="secondary" onClick={() => save()} disabled={!dirty || busy}>Save</button>
               <span className="muted">{dirty ? 'Unsaved changes' : 'Saved'}</span>
               {dirty && <button className="link" onClick={() => { setForm(toForm(letter)); setDirty(false); }}>Discard</button>}
-              {letter.status === 'draft' && <button className="push" disabled={drafting} onClick={approve}><Icon name="check" size={18} />Approve</button>}
+              {letter.status === 'draft' && <button className="push" disabled={busy} onClick={approve}><Icon name="check" size={18} />Approve</button>}
               {letter.status === 'approved' && <button className="push" onClick={openIssue}>Issue letter</button>}
             </div>
           )}
@@ -242,6 +281,9 @@ export function LetterPage() {
                 ))}
               </ul>
             </section>
+          )}
+          {letter.version_no > 0 && !drafting && (
+            <LetterChat letter={letter} waiting={waiting} onSend={tellAi} onUndo={(m) => restore(m.base_version_no, true)} />
           )}
           {letter.incoming && (
             <section className="card">
@@ -283,12 +325,12 @@ export function LetterPage() {
               </ul>
             </section>
           )}
-          {letter.status === 'draft' && !drafting && (
+          {letter.status === 'draft' && !busy && (
             <section className="card stack">
-              <h2 style={{ margin: 0 }}>{letter.version_no ? 'Ask for a new draft' : 'Draft with AI'}</h2>
-              <textarea aria-label="Instructions for the draft" rows="3" placeholder="What should change? (optional)" value={instructions} onChange={(e) => setInstructions(e.target.value)} />
+              <h2 style={{ margin: 0 }}>{letter.version_no ? 'Start again with a new draft' : 'Draft with AI'}</h2>
+              <textarea aria-label="Instructions for the draft" rows="3" placeholder="Your instructions for the whole letter (optional)" value={instructions} onChange={(e) => setInstructions(e.target.value)} />
               <button className="secondary" onClick={() => action('redraft', { instructions: instructions || null }, 'A new draft is being written')}><Icon name="spark" />Write {letter.version_no ? 'a new' : 'the'} draft</button>
-              <p className="hint">The current text is kept as an earlier version.</p>
+              {letter.version_no > 0 && <p className="hint">The AI writes the whole letter again. The current text is kept as an earlier version.</p>}
             </section>
           )}
           {letter.versions.length > 0 && (
@@ -296,7 +338,9 @@ export function LetterPage() {
               <h2>Versions</h2>
               <ul className="plain-list">
                 {letter.versions.map((v) => (
-                  <li key={v.id}><strong>Version {v.version_no}</strong>, {v.made_by_ai ? 'AI draft' : `edited by ${v.created_by_name || 'someone'}`}<div className="muted small">{formatDateTime(v.created_at)}</div></li>
+                  <li key={v.id}><strong>Version {v.version_no}</strong>, {v.made_by_ai ? (letter.messages.some((m) => m.version_no === v.version_no) ? `changed by AI for ${v.created_by_name || 'someone'}` : 'AI draft') : `edited by ${v.created_by_name || 'someone'}`}<div className="muted small">{formatDateTime(v.created_at)}</div>
+                    {letter.status === 'draft' && !busy && v.version_no !== letter.version_no && <button className="link small" onClick={() => restore(v.version_no)}>Use this version again</button>}
+                  </li>
                 ))}
               </ul>
             </section>

@@ -328,6 +328,22 @@ details summary { cursor: pointer; font-weight: 600; }
 details[open] summary { margin-bottom: 12px; }
 details .clause-text { max-height: 360px; overflow: auto; margin-bottom: 12px; font-size: 1rem; }
 
+/* ---------- Talking with the AI about a letter ---------- */
+.chat-list { list-style: none; margin: 0; padding: 0 4px 0 0; max-height: 440px; overflow: auto; display: flex; flex-direction: column; gap: 14px; }
+.chat-me, .chat-ai { padding: 9px 12px; border-radius: 10px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.chat-me { background: var(--tint); margin-left: 24px; border-bottom-right-radius: 3px; }
+.chat-me .small { display: block; color: var(--muted); }
+.chat-ai { background: #f3f5f4; margin: 6px 24px 0 0; border-bottom-left-radius: 3px; }
+.chat-ai > * { white-space: normal; }
+.chat-ai .chat-text { white-space: pre-wrap; }
+.chat-ai .waiting { margin: 0; }
+.chat-ai details { margin-top: 8px; }
+.chat-ai .link { margin-top: 8px; }
+.chat-change { padding: 8px 0; border-top: 1px solid var(--line); font-size: 0.9375rem; }
+.chat-change del, .chat-change ins { display: block; margin-top: 4px; padding: 4px 8px; border-radius: 6px; text-decoration: none; white-space: pre-wrap; }
+.chat-change del { background: var(--red-tint); text-decoration: line-through; text-decoration-color: rgb(179 38 30 / 45%); }
+.chat-change ins { background: var(--tint); }
+
 /* ---------- Gmail ---------- */
 .connect-mail { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 32px; align-items: start; }
 .how-to { padding: 18px 20px; border-radius: 10px; background: var(--tint); }
@@ -349,7 +365,7 @@ details .clause-text { max-height: 360px; overflow: auto; margin-bottom: 12px; f
 .mail-list .what .icon { flex: none; }
 .mail-list .when { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; color: var(--muted); font-size: 0.875rem; }
 .mail-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 42vh; overflow: auto; padding: 14px 16px; border: 1px solid var(--line); border-radius: 8px; }
-.from-party { max-width: 340px; }
+.letter-facts { grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr)); }
 .mail-file { padding: 5px 0; }
 .mail-file span { overflow-wrap: anywhere; }
 .file-button { flex-direction: row; position: relative; overflow: hidden; cursor: pointer; }

@@ -4,7 +4,7 @@ The Node API never calls this program. It only adds rows to `jobs`; this worker
 picks them up, does the work and writes the result back. Work goes on whether or not anybody has
 the website open. Jobs run in lanes, so nobody waits for somebody else's long agreement:
   reading lane   read_document, split_clauses (one file at a time, using several processors)
-  quick lanes    read_attachment, draft_letter, answer_question (QUICK_LANES at the same time)
+  quick lanes    read_attachment, draft_letter, letter_message, answer_question (QUICK_LANES at the same time)
 PostgreSQL wakes the lanes the moment a job is added (NOTIFY); they also look every few seconds.
 
 Job types:
@@ -12,6 +12,7 @@ Job types:
   split_clauses    clauses and suggested changes again from the stored page text
   read_attachment  text of a PDF attached to an incoming letter
   draft_letter     AI draft of a reply letter (see drafting.py)
+  letter_message   a question about a letter, or a change to it (see letter_chat.py)
   answer_question  answer to a question from the agreements (see questions.py)
 
 Run:  python worker.py          (keeps running, checks for work every few seconds)
@@ -38,6 +39,7 @@ import reading
 from ai import AiClient, AiError
 from clauses import CONDITION_SOURCES, split_clauses, suggest_change
 from drafting import Drafter
+from letter_chat import letter_message
 from office import OfficeError, office_text
 from questions import answer_question
 
@@ -113,6 +115,7 @@ class Worker:
             "split_clauses": self.split_clauses_job,
             "read_attachment": self.read_attachment,
             "draft_letter": self.draft_letter,
+            "letter_message": self.letter_message,
             "answer_question": self.answer_question,
         }
 
@@ -210,6 +213,9 @@ class Worker:
             elif job["type"] == "read_attachment":
                 conn.execute("UPDATE attachments SET status = 'failed' WHERE id = %s",
                              (int(job["payload"]["attachment_id"]),))
+            elif job["type"] == "letter_message":
+                conn.execute("UPDATE letter_messages SET status = 'failed', error = %s WHERE id = %s AND status = 'waiting'",
+                             (error[:2000], int(job["payload"]["message_id"])))
             elif job["type"] == "answer_question":
                 conn.execute("UPDATE questions SET status = 'failed', error = %s WHERE id = %s",
                              (error[:2000], int(job["payload"]["question_id"])))
@@ -521,6 +527,11 @@ class Worker:
     def draft_letter(self, conn, job: dict) -> str:
         drafter = Drafter(conn, AiClient(conn), lambda pct, msg: self.set_progress(conn, job["id"], pct, msg))
         return drafter.run(job)
+
+    # ---------- letter_message ----------
+
+    def letter_message(self, conn, job: dict) -> str:
+        return letter_message(conn, AiClient(conn), job, lambda pct, msg: self.set_progress(conn, job["id"], pct, msg))
 
     # ---------- answer_question ----------
 

@@ -170,35 +170,55 @@ const parseUid = (value) => {
 mailRouter.get('/mail/messages/:uid', async (req, res) => {
   const { box: from, account_id: chosen, uid_validity: uidValidity } = messageQuery.parse(req.query);
   const message = await readMessage(await openAccount(req.projectId, chosen), { box: from, uid: parseUid(req.params.uid), uidValidity });
-  const [{ rows }, { rows: parties }] = await Promise.all([
+  const [{ rows }, { rows: parties }, facts] = await Promise.all([
     query('SELECT id FROM incoming WHERE project_id = $1 AND mail_message_id = $2', [req.projectId, message.message_id]),
     query('SELECT type, email FROM parties WHERE project_id = $1', [req.projectId]),
+    emailFacts(req.projectId, message),
   ]);
   const { message_id: _, ...shown } = message;
-  res.json({ ...shown, incoming_id: rows[0]?.id ?? null, from_party: partyOf(message.from?.address, parties) });
+  res.json({ ...shown, ...facts, incoming_id: rows[0]?.id ?? null, from_party: partyOf(message.from?.address, parties) });
 });
 
+const day = z.preprocess((v) => (v === '' ? null : v), z.iso.date('Use a date').nullable().optional());
 const dayInIndia = (iso) => new Date(iso).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+
+// What an email says about the letter: their number and date (from the subject) and the day it came.
+async function emailFacts(projectId, mail) {
+  const facts = subjectFacts(mail.subject);
+  const { rows } = facts.reference_no
+    ? await query('SELECT 1 FROM letters WHERE project_id = $1 AND lower(letter_no) = lower($2) LIMIT 1', [projectId, facts.reference_no])
+    : { rows: [] };
+  const theirs = rows[0] ? {} : facts; // our own number in a reply is not theirs
+  const day = dayInIndia(mail.date);
+  return {
+    reference_no: theirs.reference_no ?? null,
+    // An email without files is the letter itself, so its own day is the letter date.
+    letter_date: theirs.letter_date ?? (mail.files.some((f) => !f.inline) ? null : day),
+    received_date: day,
+  };
+}
 
 // Brings one email in: fills the letter form from it, stores the chosen files and starts reading them.
 mailRouter.post('/mail/messages/:uid/import', async (req, res) => {
   const body = messageQuery.extend({
     parts: z.array(z.string().regex(/^[\d.]{1,40}$/)).max(50),
     from_party: z.enum(['authority', 'contractor', 'other']).nullish(), // chosen by the user; else found from the address
+    reference_no: z.string().trim().max(300).transform((v) => v || null).nullable().optional(),
+    letter_date: day,
+    received_date: day,
   }).parse(req.body);
   const account = await openAccount(req.projectId, body.account_id);
   const chosen = new Set(body.parts);
   const mail = await readMessage(account, { box: body.box, uid: parseUid(req.params.uid), uidValidity: body.uid_validity },
     (f) => chosen.has(f.part) && f.readable && !f.too_big);
 
-  const [{ rows: parties }, { rows: ours }] = await Promise.all([
+  const [{ rows: parties }, found] = await Promise.all([
     query('SELECT type, email FROM parties WHERE project_id = $1', [req.projectId]),
-    query('SELECT letter_no FROM letters WHERE project_id = $1 AND letter_no IS NOT NULL', [req.projectId]),
+    emailFacts(req.projectId, mail),
   ]);
-  const facts = subjectFacts(mail.subject);
-  if (ours.some((l) => l.letter_no.toLowerCase() === facts.reference_no?.toLowerCase())) Object.assign(facts, { reference_no: null, letter_date: null });
+  // What the user corrected in the window counts; an emptied box stays empty.
+  const facts = Object.fromEntries(Object.entries(found).map(([k, v]) => [k, body[k] === undefined ? v : body[k]]));
   const party = body.from_party ?? partyOf(mail.from?.address, parties);
-  const day = dayInIndia(mail.date);
   const files = [];
   const skipped = [];
   for (const f of mail.files.filter((x) => chosen.has(x.part))) {
@@ -220,9 +240,7 @@ mailRouter.post('/mail/messages/:uid/import', async (req, res) => {
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          ON CONFLICT (project_id, mail_message_id) WHERE mail_message_id IS NOT NULL DO NOTHING RETURNING id`,
         [req.projectId, party, mail.from && (mail.from.name || mail.from.address).slice(0, 300), mail.subject.slice(0, 1000) || null,
-          mail.text.slice(0, 100000) || null, facts.reference_no ?? null,
-          // An email without files is the letter itself, so its own day is the letter date.
-          facts.letter_date ?? (mail.files.some((f) => !f.inline) ? null : day), day,
+          mail.text.slice(0, 100000) || null, facts.reference_no, facts.letter_date, facts.received_date,
           party && { authority: 'client_ae', contractor: 'client_contractor' }[party], req.user.id,
           mail.message_id, mail.reply_to, mail.others, account.id],
       );

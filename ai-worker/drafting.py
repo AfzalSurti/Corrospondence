@@ -49,7 +49,9 @@ Return only a JSON object:
      "clause_numbers": ["clause numbers the letter mentions or that obviously apply, e.g. \\"14.1\\""],
      "search_terms": ["2-4 short keyword phrases to find the relevant contract clauses, e.g. \\"extension of time\\""]}
   ],
-  "suggested_subject": "short subject line for the reply"
+  "suggested_subject": "short subject line for the reply",
+  "letter_number": "the sender's own letter number of this letter, exactly as written, or empty",
+  "letter_date": "the date of this letter, exactly as written, or empty"
 }
 Do not invent clause numbers you are unsure of; use search_terms instead."""
 
@@ -235,6 +237,68 @@ def letter_label(row: dict) -> str:
     return f"{whose} No. {row['number'] or BLANK} dated {format_date(row['date'])}"
 
 
+def incoming_text(incoming: dict | None, attachments_text: str, letter: dict) -> str:
+    if incoming is None:
+        return f"(No incoming letter. Subject: {inside_tags(letter['subject'])})"
+    text = (
+        f"From: {incoming['from_party'] or ''} {incoming['sender_name'] or ''}\n"
+        f"Their reference: {incoming['reference_no'] or ''}  Dated: {incoming['letter_date'] or ''}\n"
+        f"Subject: {incoming['subject'] or ''}\n\n{incoming['body'] or ''}"
+    )
+    return inside_tags(text[:MAX_INCOMING_CHARS] + attachments_text)
+
+
+def clause_block(clauses_by_ref: dict[str, dict]) -> str:
+    return "\n\n".join(
+        f'<clause ref="{ref}" number="{c["clause_no"]}" agreement="{c["agreement_label"]}" pages="{c["pages"]}">'
+        + (" UNCONFIRMED CHANGES PENDING." if c["pending"] else "")
+        + f'\n{inside_tags(c.get("title"))}\n{inside_tags(c["text"][:MAX_CLAUSE_CHARS])}\n</clause>'
+        for ref, c in clauses_by_ref.items()
+    ) or "(no clauses found in the uploaded agreements)"
+
+
+def earlier_block(earlier: dict[str, dict]) -> str:
+    return "\n\n".join(
+        f'<earlier_letter ref="{ref}" from="{"us" if row["kind"] == "ours" else "them"}" '
+        f'number="{inside_tags(row["number"]).replace(chr(34), "")}" date="{row["date"] or ""}">\n'
+        f'{inside_tags(row["subject"])}\n{inside_tags((row["body"] or "")[:MAX_EARLIER_CHARS])}\n</earlier_letter>'
+        for ref, row in earlier.items()
+    ) or "(none)"
+
+
+MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+
+
+def read_date(text: str) -> date | None:
+    """26.12.2026, 26/12/26, 26th December 2026, December 26, 2026 or 2026-12-26 (day before month, as in India)."""
+    text = text.strip().lower()
+    try:
+        if m := re.fullmatch(r"(\d{4})-(\d\d)-(\d\d)", text):
+            return date(int(m[1]), int(m[2]), int(m[3]))
+        if m := re.fullmatch(r"(\d{1,2})\s*[./-]\s*(\d{1,2})\s*[./-]\s*(\d{4}|\d\d)", text):
+            return date(int(m[3]) + (2000 if len(m[3]) == 2 else 0), int(m[2]), int(m[1]))
+        if m := re.fullmatch(r"(\d{1,2})(?:st|nd|rd|th)?[\s.,-]*([a-z]{3})[a-z]*[\s.,'-]*(\d{4})", text):
+            return date(int(m[3]), MONTHS.index(m[2]) + 1, int(m[1]))
+        if m := re.fullmatch(r"([a-z]{3})[a-z]*[\s.]*(\d{1,2})(?:st|nd|rd|th)?[\s,]+(\d{4})", text):
+            return date(int(m[3]), MONTHS.index(m[1]) + 1, int(m[2]))
+    except ValueError:  # 31.02.2026, or no month name
+        pass
+    return None
+
+
+def letter_facts(understanding: dict, text: str, our_numbers: list[str]) -> tuple[str | None, date | None]:
+    """The sender's letter number and date as the AI found them: only when they really stand in the text,
+    and never one of our own letter numbers (which their letter may cite)."""
+    flat = normalise_for_match(text)
+    number = re.sub(r"\s+", " ", str(understanding.get("letter_number") or "")).strip(" .,")
+    if not (2 <= len(number) <= 100 and re.search(r"\d", number) and normalise_for_match(number) in flat
+            and number.lower() not in our_numbers):
+        number = None
+    written = str(understanding.get("letter_date") or "").strip()
+    day = read_date(written) if written and normalise_for_match(written) in flat else None
+    return number, day if day and day.year >= 2000 else None
+
+
 # ---------- The job ----------
 
 
@@ -274,7 +338,7 @@ class Drafter:
             (letter["project_id"], agreement_type),
         ).fetchall()
 
-        incoming_block = self._incoming_block(incoming, attachments_text, letter)
+        incoming_block = incoming_text(incoming, attachments_text, letter)
         user_id = payload.get("user_id")
 
         # Step 1: understand.
@@ -283,6 +347,8 @@ class Drafter:
             UNDERSTAND_SYSTEM, f"<incoming_letter>\n{incoming_block}\n</incoming_letter>",
             job=job, user_id=user_id, max_tokens=1200,
         )
+        if incoming:
+            unread += self._complete_incoming(incoming, understanding, attachments_text)
         issues = [i for i in understanding.get("issues") or [] if isinstance(i, dict)]
 
         # Step 2: find clauses (software, not AI).
@@ -299,26 +365,14 @@ class Drafter:
         # Step 3: write.
         self.progress(55, f"Writing the letter using {len(clauses)} clauses")
         clauses_by_ref = {f"C{i + 1}": c for i, c in enumerate(clauses)}
-        clause_block = "\n\n".join(
-            f'<clause ref="{ref}" number="{c["clause_no"]}" agreement="{c["agreement_label"]}" pages="{c["pages"]}">'
-            + (" UNCONFIRMED CHANGES PENDING." if c["pending"] else "")
-            + f'\n{inside_tags(c.get("title"))}\n{inside_tags(c["text"][:MAX_CLAUSE_CHARS])}\n</clause>'
-            for ref, c in clauses_by_ref.items()
-        ) or "(no clauses found in the uploaded agreements)"
-        earlier_block = "\n\n".join(
-            f'<earlier_letter ref="{ref}" from="{"us" if row["kind"] == "ours" else "them"}" '
-            f'number="{inside_tags(row["number"]).replace(chr(34), "")}" date="{row["date"] or ""}">\n'
-            f'{inside_tags(row["subject"])}\n{inside_tags((row["body"] or "")[:MAX_EARLIER_CHARS])}\n</earlier_letter>'
-            for ref, row in earlier.items()
-        ) or "(none)"
         written = self.ai.chat_json(
             WRITE_SYSTEM,
             f"<project>{project.get('name') or ''} — {project.get('name_of_work') or ''}</project>\n"
             f"<our_role>Authority's Engineer, replying to {PARTY_LABEL.get(letter['to_party'] or 'other', 'the sender')}</our_role>\n"
             f"<summary>{understanding.get('summary') or ''}</summary>\n"
             f"<instructions>{letter['instructions'] or 'Reply to each point raised, with reference to the contract.'}</instructions>\n"
-            f"<clauses>\n{clause_block}\n</clauses>\n"
-            f"<earlier_letters>\n{earlier_block}\n</earlier_letters>\n"
+            f"<clauses>\n{clause_block(clauses_by_ref)}\n</clauses>\n"
+            f"<earlier_letters>\n{earlier_block(earlier)}\n</earlier_letters>\n"
             f"<incoming_letter>\n{incoming_block}\n</incoming_letter>",
             job=job, user_id=user_id, max_tokens=4000,
         )
@@ -352,15 +406,24 @@ class Drafter:
 
     # ----- steps -----
 
-    def _incoming_block(self, incoming, attachments_text: str, letter) -> str:
-        if incoming is None:
-            return f"(No incoming letter. Subject: {letter['subject'] or ''})"
-        text = (
-            f"From: {incoming['from_party'] or ''} {incoming['sender_name'] or ''}\n"
-            f"Their reference: {incoming['reference_no'] or ''}  Dated: {incoming['letter_date'] or ''}\n"
-            f"Subject: {incoming['subject'] or ''}\n\n{incoming['body'] or ''}"
-        )
-        return inside_tags(text[:MAX_INCOMING_CHARS] + attachments_text)
+    def _complete_incoming(self, incoming, understanding: dict, attachments_text: str) -> list[str]:
+        """The sender's letter number and date often stand only in the attached PDF. Empty ones are filled in."""
+        ours = [r["letter_no"].lower() for r in self.conn.execute(
+            "SELECT letter_no FROM letters WHERE project_id = %s AND letter_no IS NOT NULL", (incoming["project_id"],)).fetchall()]
+        text = f"{incoming['subject'] or ''}\n{incoming['body'] or ''}\n{attachments_text}"
+        number, day = letter_facts(understanding, text, ours)
+        notes = []
+        if number and not incoming["reference_no"]:
+            incoming["reference_no"] = number
+            notes.append(f"Their letter number {number} was read from the letter. Check it.")
+        if day and not incoming["letter_date"] and not (incoming["received_date"] and day > incoming["received_date"]):
+            incoming["letter_date"] = day
+            notes.append(f"Their letter date {format_date(day)} was read from the letter. Check it.")
+        if notes:
+            self.conn.execute(
+                """UPDATE incoming SET reference_no = coalesce(reference_no, %s), letter_date = coalesce(letter_date, %s)
+                    WHERE id = %s""", (incoming["reference_no"], incoming["letter_date"], incoming["id"]))
+        return notes
 
     def _save(self, letter, project, parties, incoming, agreement_type, written, understanding, body,
               clause_rows, warnings, user_id, earlier, cited, deadlines) -> None:

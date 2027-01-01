@@ -32,6 +32,7 @@ const ACTION_TEXT = {
   deadline_updated: 'Changed a deadline',
   deadline_deleted: 'Deleted a deadline',
   letter_edited: 'Edited a letter',
+  letter_ai_change: 'Asked the AI to change a letter',
   letter_approved: 'Approved a letter',
   letter_issued: 'Issued a letter',
   letter_sent: 'Sent a letter by email',

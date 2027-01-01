@@ -102,7 +102,7 @@ test('an email is shown as plain text', async () => {
   assert.equal(r.text, 'Dear Sir,\nPlease find our compliance of the observations on COS-02.\nRegards');
   assert.deepEqual(r.files.map((f) => [f.name, f.readable, f.inline]), [
     ['COS-02 compliance – final.pdf', true, false], ['logo.png', true, true], ['drawings.zip', false, false], ['not-really.pdf', true, false]]);
-  assert.equal(r.from_party, 'contractor');
+  assert.deepEqual([r.from_party, r.reference_no, r.letter_date, r.received_date], ['contractor', 'SIPL/SS/823', '2026-12-26', '2026-12-26']);
   await asha.get(`${mail}/messages/15?uid_validity=8`).expect(409);
   await asha.get(`${mail}/messages/99`).expect(404);
 });
@@ -245,9 +245,10 @@ test('one account for two projects; the password is deleted with its last projec
   assert.deepEqual(choices.map((c) => [c.email, c.project_count]), [[EMAIL, 1]]);
   await asha.post(`${other}/accounts`).send({ account_id: choices[0].id }).expect(200);
   assert.equal((await asha.get(`${other}/messages`)).body.messages[0].incoming_id, null); // letters stay with their own project
-  const chosen = await asha.post(`${other}/messages/15/import`).send({ parts: [], from_party: 'authority' }).expect(201);
+  const chosen = await asha.post(`${other}/messages/15/import`).send({ parts: [], from_party: 'authority', reference_no: 'X/1', letter_date: '' }).expect(201);
   const row = (await asha.get(`/api/projects/${otherId}/incoming/${chosen.body.id}`)).body;
   assert.deepEqual([row.from_party, row.agreement_type], ['authority', 'client_ae']);
+  assert.deepEqual([row.reference_no, row.letter_date, row.received_date], ['X/1', null, '2026-12-26']); // as corrected in the window
   await asha.delete(`${mail}/accounts/${accountId}`).expect(200);
   assert.equal((await s.db.query('SELECT 1 FROM mail_accounts')).rowCount, 1);
   await asha.get(`${mail}/messages`).expect(400);

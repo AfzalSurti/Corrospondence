@@ -167,6 +167,9 @@ async function queueDraft(client, projectId, letterId, userId) {
     [letterId],
   );
   if (busy[0]) throw badRequest('A draft for this letter is already being written');
+  const { rows: changing } = await client.query(
+    `SELECT 1 FROM letter_messages WHERE letter_id = $1 AND status = 'waiting' AND kind = 'change'`, [letterId]);
+  if (changing[0]) throw badRequest('The AI is still changing this letter');
   const { rows } = await client.query(
     `INSERT INTO jobs (type, project_id, payload) VALUES ('draft_letter', $1, $2) RETURNING id, status`,
     [projectId, { letter_id: letterId, user_id: userId }],
@@ -229,7 +232,7 @@ lettersRouter.post('/letters', async (req, res) => {
 
 export async function letterDetails(projectId, letterId) {
   const letter = await getLetter(projectId, letterId);
-  const [{ rows: versions }, { rows: references }, { rows: jobs }] = await Promise.all([
+  const [{ rows: versions }, { rows: references }, { rows: jobs }, { rows: messages }] = await Promise.all([
     query(
       `SELECT v.id, v.version_no, v.body, v.made_by_ai, v.created_at, u.name AS created_by_name
        FROM letter_versions v LEFT JOIN users u ON u.id = v.created_by WHERE v.letter_id = $1 ORDER BY v.version_no DESC`,
@@ -239,6 +242,13 @@ export async function letterDetails(projectId, letterId) {
     query(
       `SELECT id, status, progress, message, error, updated_at FROM jobs
        WHERE type = 'draft_letter' AND (payload->>'letter_id')::bigint = $1 ORDER BY id DESC LIMIT 1`,
+      [letterId],
+    ),
+    query(
+      `SELECT * FROM (SELECT m.id, m.kind, m.message, m.status, m.answer, m.sources, m.changes, m.warnings, m.base_version_no,
+                             m.version_no, m.error, m.created_at, u.name AS created_by_name
+         FROM letter_messages m LEFT JOIN users u ON u.id = m.created_by WHERE m.letter_id = $1 ORDER BY m.id DESC LIMIT 50) x
+       ORDER BY id`,
       [letterId],
     ),
   ]);
@@ -262,6 +272,7 @@ export async function letterDetails(projectId, letterId) {
     clauses,
     incoming,
     job: jobs[0] ?? null,
+    messages,
   };
 }
 
@@ -412,6 +423,72 @@ lettersRouter.post('/letters/:letterId/redraft', async (req, res) => {
     return queueDraft(client, req.projectId, letter.id, req.user.id);
   });
   res.status(201).json({ job });
+});
+
+// Ask the AI about this letter, or let it change the draft (ai-worker/letter_chat.py).
+lettersRouter.post('/letters/:letterId/messages', async (req, res) => {
+  const body = z.object({
+    kind: z.enum(['question', 'change']),
+    message: z.string().trim().min(3, 'Write a little more').max(4000),
+  }).parse(req.body);
+  const letterId = parseId(req.params.letterId);
+  await getLetter(req.projectId, letterId);
+  await transaction(async (client) => {
+    const { rows } = await client.query('SELECT status FROM letters WHERE id = $1 FOR UPDATE', [letterId]);
+    if (body.kind === 'change' && rows[0]?.status !== 'draft') throw badRequest('Only a draft can be changed. Put the letter back to draft first.');
+    const { rows: state } = await client.query(
+      `SELECT EXISTS (SELECT 1 FROM letter_versions WHERE letter_id = $1) AS has_text,
+              EXISTS (SELECT 1 FROM letter_messages WHERE letter_id = $1 AND status = 'waiting') AS waiting,
+              EXISTS (SELECT 1 FROM jobs WHERE type = 'draft_letter' AND status IN ('waiting', 'running')
+                         AND (payload->>'letter_id')::bigint = $1) AS drafting`, [letterId]);
+    if (state[0].drafting) throw badRequest('Wait until the draft is written');
+    if (!state[0].has_text) throw badRequest('The letter has no text yet');
+    if (state[0].waiting) throw new HttpError(409, 'The AI is still working on the last message for this letter');
+    const { rows: added } = await client.query(
+      'INSERT INTO letter_messages (letter_id, kind, message, created_by) VALUES ($1, $2, $3, $4) RETURNING id',
+      [letterId, body.kind, body.message, req.user.id]);
+    await client.query(`INSERT INTO jobs (type, project_id, payload) VALUES ('letter_message', $1, $2)`,
+      [req.projectId, { message_id: added[0].id, user_id: req.user.id }]);
+    if (body.kind === 'change') {
+      await logActivity({ userId: req.user.id, projectId: req.projectId, action: 'letter_ai_change', details: { letter_id: letterId } }, client);
+    }
+  });
+  res.status(201).json(await letterDetails(req.projectId, letterId));
+});
+
+// Brings back the text of an earlier version, as a new version. Used for "Undo" too.
+lettersRouter.post('/letters/:letterId/versions/:versionNo/restore', async (req, res) => {
+  const letterId = parseId(req.params.letterId);
+  const versionNo = parseId(req.params.versionNo);
+  await getLetter(req.projectId, letterId);
+  await transaction(async (client) => {
+    const { rows } = await client.query('SELECT status, subject, warnings FROM letters WHERE id = $1 FOR UPDATE', [letterId]);
+    if (rows[0]?.status !== 'draft') throw badRequest('Only a draft can be changed');
+    const { rows: latest } = await client.query('SELECT max(version_no) AS n FROM letter_versions WHERE letter_id = $1', [letterId]);
+    // Undoing the newest AI change also brings its old subject back and ends its warnings.
+    const { rows: undone } = await client.query(
+      `SELECT changes, warnings FROM letter_messages WHERE letter_id = $1 AND version_no = $2 AND base_version_no = $3`, [letterId, latest[0].n, versionNo]);
+    const subject = undone[0]?.changes.find((c) => c.part === 'Subject');
+    if (subject && subject.after === rows[0].subject) await client.query('UPDATE letters SET subject = $1 WHERE id = $2', [subject.before, letterId]);
+    const { rows: added } = await client.query(
+      `INSERT INTO letter_versions (letter_id, version_no, body, created_by, made_by_ai)
+       SELECT letter_id, $3::int + 1, body, $4, false FROM letter_versions WHERE letter_id = $1 AND version_no = $2 RETURNING id`,
+      [letterId, versionNo, latest[0].n, req.user.id]);
+    if (!added[0]) throw notFound('Version not found');
+    await client.query(
+      `INSERT INTO letter_clauses (letter_version_id, clause_id, clause_no, quoted_text, quote_matches, problem)
+       SELECT $3, c.clause_id, c.clause_no, c.quoted_text, c.quote_matches, c.problem
+       FROM letter_clauses c JOIN letter_versions v ON v.id = c.letter_version_id WHERE v.letter_id = $1 AND v.version_no = $2 ORDER BY c.id`,
+      [letterId, versionNo, added[0].id]);
+    // Wrong quotes that are in the text again are pointed out again (same words as in ai-worker/drafting.py).
+    const { rows: wrong } = await client.query(
+      'SELECT clause_no, quoted_text FROM letter_clauses WHERE letter_version_id = $1 AND quote_matches = false ORDER BY id', [added[0].id]);
+    const warnings = new Set(rows[0].warnings.filter((w) => !undone[0]?.warnings.includes(w)));
+    for (const w of wrong) warnings.add(`Quote not found word for word in ${w.clause_no ? `Clause ${w.clause_no}` : 'an unknown clause'}: "${w.quoted_text.slice(0, 120)}"`);
+    await client.query('UPDATE letters SET warnings = $1, updated_at = now() WHERE id = $2', [JSON.stringify([...warnings]), letterId]);
+    await logActivity({ userId: req.user.id, projectId: req.projectId, action: 'letter_edited', details: { letter_id: letterId, restored_version: versionNo } }, client);
+  });
+  res.json(await letterDetails(req.projectId, letterId));
 });
 
 lettersRouter.post('/letters/:letterId/approve', async (req, res) => {
