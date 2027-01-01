@@ -58,6 +58,19 @@ def not_considered(documents: list[dict]) -> list[str]:
     return notes
 
 
+def text_parts(text: str, size: int = 3000) -> list[str]:
+    """Word and Excel files have no pages: their text is cut at line ends into parts of about one page."""
+    parts, current = [], ""
+    for line in text.splitlines(keepends=True):
+        while len(line) > size:  # one endless line
+            line, rest = line[:size], line[size:]
+            parts, current, line = [*parts, current, line], "", rest
+        if len(current) + len(line) > size:
+            parts, current = [*parts, current], ""
+        current += line
+    return [p.strip() for p in [*parts, current] if p.strip()]
+
+
 def in_attribute(text) -> str:
     return re.sub(r'[\s"<>]+', " ", inside_tags(text)).strip()
 

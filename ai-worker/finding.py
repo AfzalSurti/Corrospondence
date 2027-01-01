@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 
-MAX_CLAUSES = 12
+MAX_CLAUSES = 16
 MAX_EARLIER_LETTERS = 5
 
 AGREEMENT_LABEL = {
@@ -24,8 +24,14 @@ ANY_WORD_QUERY = """(SELECT to_tsquery('simple', string_agg(quote_literal(lexeme
 
 def inside_tags(text) -> str:
     """Text from letters and agreements goes between tags; it must not be able to close them."""
-    return re.sub(r"<\s*/?\s*(incoming_letter|earlier_letters?|instructions|clauses?|pages?|question|letter|p|request|conversation|documents?|documents_available)\b",
+    return re.sub(r"<\s*/?\s*(incoming_letter|earlier_letters?|instructions|clauses?|pages?|question|letter|p|request|conversation|documents?|documents_available|reference_files?|reference|points?|draft|problems?|summary|project|our_role)\b",
                   "(", str(text or ""), flags=re.I)
+
+
+def take_turns(lists: list[list]) -> list:
+    """The first of every list, then the second of every list ...: no search fills all the places alone."""
+    longest = max(map(len, lists), default=0)
+    return [row[i] for i in range(longest) for row in lists if i < len(row)]
 
 
 def find_clauses(conn, agreements: list[dict], numbers: list[str], terms: list[str],
@@ -53,23 +59,29 @@ def find_clauses(conn, agreements: list[dict], numbers: list[str], terms: list[s
         })
 
     for number in numbers:
+        if terms and len(found) >= MAX_CLAUSES - 5:
+            break  # a letter that cites many clauses still gets those on its subject
         for agreement in agreements:
             add(agreement, number)
-    searches = [("websearch_to_tsquery('english', %(words)s)", term) for term in terms]
+    def search(query: str, words: str, limit: int) -> list[list[tuple]]:
+        return [[(agreement, row["clause_no"]) for row in conn.execute(
+            f"""WITH s AS MATERIALIZED (SELECT {query} AS q)
+                SELECT clause_no, max(ts_rank(search_index, s.q)) AS rank
+                  FROM clauses, s
+                 WHERE agreement_id = %(agreement)s AND clause_no IS NOT NULL AND search_index @@ s.q
+                 GROUP BY clause_no ORDER BY rank DESC, clause_no LIMIT %(limit)s""",
+            {"words": words, "agreement": agreement["id"], "limit": limit}).fetchall()] for agreement in agreements]
+
+    results: list[list[tuple]] = []
+    for term in terms:
+        rows = search("websearch_to_tsquery('english', %(words)s)", term, 3)
+        # No clause has all these words: take the best with some of them.
+        results += rows if any(rows) else search(ANY_WORD_QUERY, term, 2)
+    for agreement, clause_no in take_turns(results):
+        add(agreement, clause_no)
     if any_words:
-        searches.append((ANY_WORD_QUERY, any_words))
-    for query, words in searches:
-        for agreement in agreements:
-            rows = conn.execute(
-                f"""WITH s AS MATERIALIZED (SELECT {query} AS q)
-                    SELECT clause_no, max(ts_rank(search_index, s.q)) AS rank
-                      FROM clauses, s
-                     WHERE agreement_id = %(agreement)s AND clause_no IS NOT NULL AND search_index @@ s.q
-                     GROUP BY clause_no ORDER BY rank DESC, clause_no LIMIT 3""",
-                {"words": words, "agreement": agreement["id"]},
-            ).fetchall()
-            for row in rows:
-                add(agreement, row["clause_no"])
+        for agreement, clause_no in take_turns(search(ANY_WORD_QUERY, any_words, 3)):
+            add(agreement, clause_no)
     return found
 
 

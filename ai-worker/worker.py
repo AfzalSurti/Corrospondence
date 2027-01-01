@@ -42,6 +42,7 @@ from clauses import CONDITION_SOURCES, split_clauses, suggest_change
 from drafting import Drafter
 from letter_chat import letter_message
 from office import OfficeError, office_text
+from other_documents import text_parts
 from questions import answer_question
 
 log = logging.getLogger("worker")
@@ -52,6 +53,7 @@ MAX_ATTEMPTS = 3
 # worker was killed mid-job) and is tried again. Long jobs report progress often.
 STUCK_AFTER_MINUTES = 30
 MAX_ATTACHMENT_PAGES = 30
+MAX_REFERENCE_PAGES = 100  # the AI gets the parts that fit, so these may be longer
 READING_JOBS = ["read_document", "split_clauses"]
 
 
@@ -81,19 +83,6 @@ def load_env_file(path: Path) -> None:
         if line and not line.startswith("#") and "=" in line:
             key, value = line.split("=", 1)
             os.environ.setdefault(key.strip(), value.strip())
-
-
-def text_parts(text: str, size: int = 3000) -> list[str]:
-    """Word and Excel files have no pages: their text is cut at line ends into parts of about one page."""
-    parts, current = [], ""
-    for line in text.splitlines(keepends=True):
-        while len(line) > size:  # one endless line
-            line, rest = line[:size], line[size:]
-            parts, current, line = [*parts, current, line], "", rest
-        if len(current) + len(line) > size:
-            parts, current = [*parts, current], ""
-        current += line
-    return [p.strip() for p in [*parts, current] if p.strip()]
 
 
 class ReadError(Exception):
@@ -518,20 +507,21 @@ class Worker:
             text = self.read_office_or_picture(path)
             conn.execute("UPDATE attachments SET text = %s, status = 'ready' WHERE id = %s", (text.replace("\x00", ""), attachment_id))
             return f"{len(text)} characters read"
+        limit = MAX_REFERENCE_PAGES if row["is_reference"] else MAX_ATTACHMENT_PAGES
         pdf = open_pdf(path)
         try:
             page_count = pdf.page_count
-            raw = reading.page_texts(pdf, min(page_count, MAX_ATTACHMENT_PAGES))
-            repeated = reading.find_repeated_lines(raw)
-            texts = [reading.clean_page_text(text, repeated) for text in raw]
-            to_ocr = [i for i, text in enumerate(texts) if reading.needs_ocr(text)] if reading.tesseract_available() else []
+            raw = reading.page_texts(pdf, min(page_count, limit))
+            # The user's own reference files may be rate lists: there every line is kept.
+            texts, scanned, _ = reading.split_text(raw, keep_lines=row["is_reference"])
+            to_ocr = [i for i, needed in enumerate(scanned) if needed] if reading.tesseract_available() else []
             for finished, (i, text, _) in enumerate(self.ocr_many(pdf, to_ocr), 1):
                 texts[i] = text
                 self.set_progress(conn, job["id"], 100 * finished / len(to_ocr), f"Reading page {finished} of {len(to_ocr)}")
         finally:
             close_pdf(pdf)
-        if page_count > MAX_ATTACHMENT_PAGES:
-            texts.append(f"[Only the first {MAX_ATTACHMENT_PAGES} of {page_count} pages were read]")
+        if page_count > limit:
+            texts.append(f"[Only the first {limit} of {page_count} pages were read]")
         conn.execute("UPDATE attachments SET text = %s, status = 'ready' WHERE id = %s",
                      ("\n\n".join(texts).strip(), attachment_id))
         return f"{len(raw)} pages read"

@@ -1,11 +1,12 @@
 // The project's Gmail: find a received email, read it, and bring it in as a received letter.
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
-import { PARTY_TEXT, api, formatBytes, formatDateTime } from '../api.js';
+import { PARTY_TEXT, api, formatBytes, formatDateTime, uploadAttachment } from '../api.js';
 import { ConnectMail, MailAccounts, removeQuestion } from '../components/ConnectMail.jsx';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
 import { Empty, Icon, Loading, Modal, PageHead, useDialogs } from '../components/ui.jsx';
 import { MailFilters, countFilters, readFilters } from '../components/MailFilters.jsx';
+import { PickReferences } from '../components/ReferenceFiles.jsx';
 import { useApi, useProject } from '../hooks.js';
 
 export function InboxPage() {
@@ -180,6 +181,7 @@ function Email({ projectId, accountId, box, uidValidity, row, onClose }) {
   const [parts, setParts] = useState(new Set());
   const [facts, setFacts] = useState({ from_party: '', reference_no: '', letter_date: '', received_date: '' });
   const [instructions, setInstructions] = useState('');
+  const [references, setReferences] = useState([]);
   const [busy, setBusy] = useState(null); // 'import' or 'draft'
   const [error, setError] = useState(null);
 
@@ -205,13 +207,17 @@ function Email({ projectId, accountId, box, uidValidity, row, onClose }) {
       id = res.id;
       reloadProject();
       if (res.skipped.length) toast(`Not brought in, open in Gmail: ${res.skipped.join(', ')}`);
+      for (const file of references) await uploadAttachment(projectId, id, file, { reference: true });
       if (draft && !res.already) {
         const letter = await api(`/projects/${projectId}/letters`, { method: 'POST', body: { incoming_id: id, instructions: instructions.trim() || null } });
         return navigate(`/projects/${projectId}/letters/${letter.id}`);
       }
       return navigate(`/projects/${projectId}/incoming/${id}`);
     } catch (err) {
-      if (id) return navigate(`/projects/${projectId}/incoming/${id}`); // the letter is in; only the draft did not start
+      if (id) { // the letter is in; a reference file or the draft did not go through
+        toast(`The letter is brought in, but the draft was not started: ${err.message}`);
+        return navigate(`/projects/${projectId}/incoming/${id}`);
+      }
       setError(err);
       return setBusy(null);
     }
@@ -264,6 +270,7 @@ function Email({ projectId, accountId, box, uidValidity, row, onClose }) {
                 <textarea rows="3" maxLength={4000} value={instructions} onChange={(e) => setInstructions(e.target.value)}
                   placeholder="e.g. Agree to the revised estimate, but ask for the site measurements within 7 days" />
               </label>
+              <PickReferences files={references} onChange={setReferences} disabled={Boolean(busy)} />
               {!party && <p className="hint">Choose who the letter is from to draft a reply. Enter their email under “Edit details” and it is filled in next time.</p>}
             </>
           )}

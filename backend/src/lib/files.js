@@ -55,11 +55,11 @@ export async function storeFile(projectId, folder, kind, buffer) {
 export const removeFiles = (paths) => Promise.all(paths.map((p) => fsp.rm(path.join(config.storageDir, p), { force: true })));
 
 // Adds the attachment row and the reading job. Used for uploads and for files from Gmail.
-export async function addAttachment(client, { projectId, incomingId, fileName, relPath, kind, size }) {
+export async function addAttachment(client, { projectId, incomingId, fileName, relPath, kind, size, isReference = false }) {
   const { rows } = await client.query(
-    `INSERT INTO attachments (incoming_id, file_name, storage_path, size_bytes, content_type) VALUES ($1, $2, $3, $4, $5)
-     RETURNING id, file_name, size_bytes, status, created_at`,
-    [incomingId, fileName, relPath, size, KINDS[kind]],
+    `INSERT INTO attachments (incoming_id, file_name, storage_path, size_bytes, content_type, is_reference) VALUES ($1, $2, $3, $4, $5, $6)
+     RETURNING id, file_name, is_reference, size_bytes, status, created_at`,
+    [incomingId, fileName, relPath, size, KINDS[kind], isReference],
   );
   await client.query(`INSERT INTO jobs (type, project_id, payload) VALUES ('read_attachment', $1, $2)`,
     [projectId, { attachment_id: rows[0].id }]);

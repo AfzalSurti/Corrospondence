@@ -210,11 +210,20 @@ describe('incoming letters and replies', () => {
     const att = await alice.post(`/api/projects/${projectId}/incoming/${incomingId}/attachments`).set(H)
       .set('Content-Type', 'application/pdf').set('X-File-Name', encodeURIComponent('programme.pdf')).send(pdf);
     assert.equal(att.status, 201);
+    // A reference file for the reply: stored the same way, but marked, and not counted as part of the letter.
+    const ref = await alice.post(`/api/projects/${projectId}/incoming/${incomingId}/attachments?reference=1`).set(H)
+      .set('Content-Type', 'application/pdf').set('X-File-Name', 'old-letter.pdf').send(Buffer.from('%PDF-1.4 old')).expect(201);
+    assert.deepEqual([ref.body.is_reference, att.body.is_reference], [true, false]);
+    const withFiles = (await alice.get(`/api/projects/${projectId}/incoming/${incomingId}`)).body.attachments;
+    assert.deepEqual(withFiles.map((f) => f.is_reference), [false, true]);
+    const listed = (await alice.get(`/api/projects/${projectId}/incoming`)).body.find((i) => i.id === incomingId);
+    assert.equal(listed.attachment_count, 1);
+    await bob.get(`/api/projects/${projectId}/attachments/${ref.body.id}/file`).expect(404);
     const notPdf = await alice.post(`/api/projects/${projectId}/incoming/${incomingId}/attachments`).set(H)
       .set('Content-Type', 'application/pdf').send(Buffer.from('hello'));
     assert.equal(notPdf.status, 400);
     const { rows } = await env.db.query(`SELECT count(*)::int AS n FROM jobs WHERE type = 'read_attachment'`);
-    assert.equal(rows[0].n, 1);
+    assert.equal(rows[0].n, 2);
   });
 
   test('asking for an AI draft queues a job and fills the address from the project', async () => {

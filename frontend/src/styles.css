@@ -252,6 +252,8 @@ dialog.modal::backdrop { background: rgb(0 30 20 / 55%); }
 .doc { display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; gap: 4px 14px; align-items: center; padding: 14px 0; border-top: 1px solid var(--line); }
 .doc > .icon { color: var(--green); width: 30px; height: 30px; }
 .doc a { font-weight: 600; overflow-wrap: anywhere; }
+.drop.slim { padding: 12px 14px; }
+.people + .drop.slim { margin-top: 10px; }
 .doc-about { margin: 2px 0 4px; white-space: pre-line; overflow-wrap: anywhere; }
 .doc .progress { margin-top: 8px; max-width: 360px; }
 .meta { display: flex; flex-wrap: wrap; gap: 2px 14px; align-items: center; color: var(--muted); font-size: 0.9375rem; margin-top: 3px; }

@@ -4,6 +4,7 @@ import { Link, useNavigate, useParams } from 'react-router';
 import { AGREEMENT_TYPES, ATTACHMENT_TYPES, LETTER_STATUS_TEXT, api, formatBytes, today, uploadAttachment } from '../api.js';
 import { ReplyBy } from '../components/Deadlines.jsx';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
+import { ReferenceFiles } from '../components/ReferenceFiles.jsx';
 import { Icon, Loading, Menu, PageHead, useDialogs } from '../components/ui.jsx';
 import { clearDraft, readDraft, useApi, useKeepDraft, useProject, usePoll, useUnsavedWarning } from '../hooks.js';
 
@@ -27,6 +28,7 @@ export function IncomingPage() {
   const [instructions, setInstructions] = useState('');
   const [saving, setSaving] = useState(false);
   const [drafting, setDrafting] = useState(false);
+  const [sending, setSending] = useState(false); // reference files on their way
   const [touched, setTouched] = useState(() => isNew && Boolean(readDraft(draftName, 'new')));
   const [error, setError] = useState(null);
 
@@ -123,16 +125,18 @@ export function IncomingPage() {
 
   if (!form) return error ? <ErrorMessage error={error} /> : <Loading />;
 
+  const attachments = incoming?.attachments.filter((a) => !a.is_reference) ?? [];
   const reply = (
     <section className="card stack">
       <h2>Draft a reply</h2>
-      {isNew ? <p className="muted">Save the letter first. Then the AI can write a draft reply using the clauses in force.</p> : (
+      {isNew ? <p className="muted">Save the letter first. Then add reference files and your instructions, and the AI writes a draft reply.</p> : (
         <>
           <label>Your instructions (optional)
             <textarea rows="5" value={instructions} onChange={(e) => setInstructions(e.target.value)}
               placeholder="e.g. Reject the extension request; ask for a revised programme within 7 days under Clause 14.2" />
           </label>
-          <button onClick={draftReply} disabled={drafting || saving}><Icon name="spark" />{drafting ? 'Starting…' : dirty ? 'Save and draft reply' : 'Draft reply with AI'}</button>
+          <ReferenceFiles projectId={projectId} incomingId={incomingId} onBusy={setSending} />
+          <button onClick={draftReply} disabled={drafting || saving || sending}><Icon name="spark" />{drafting ? 'Starting…' : dirty ? 'Save and draft reply' : 'Draft reply with AI'}</button>
           <p className="hint">Every quote is checked against the stored clause text. You review and approve the letter; nothing is sent until you press Send.</p>
           {incoming?.replies.length > 0 && (
             <div>
@@ -187,11 +191,11 @@ export function IncomingPage() {
             <label>Their letter date<input type="date" value={form.letter_date} onChange={set('letter_date')} /></label>
             <label>Received on<input type="date" value={form.received_date} onChange={set('received_date')} /></label>
           </div>
-          {incoming?.attachments.length > 0 && (
+          {attachments.length > 0 && (
             <div>
               <h3>Attachments</h3>
               <ul className="people">
-                {incoming.attachments.map((a) => (
+                {attachments.map((a) => (
                   <li key={a.id}>
                     <span>
                       <a href={`/api/projects/${projectId}/attachments/${a.id}/file`} target="_blank" rel="noreferrer">{a.file_name}</a><br />

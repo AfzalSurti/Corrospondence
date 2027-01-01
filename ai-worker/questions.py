@@ -14,7 +14,7 @@ import re
 from psycopg.types.json import Jsonb
 
 from ai import AiClient, AiError
-from drafting import clause_numbers_in, quote_matches
+from drafting import source_text, clause_numbers_in, quote_matches
 from finding import AGREEMENT_LABEL, find_clauses, find_pages, inside_tags
 from other_documents import (
     CHOOSE, USE, chosen_documents, document_block, documents_list, find_document_pages, project_documents, readable,
@@ -59,14 +59,14 @@ def check_answer(answer: dict, sources: dict[str, dict]) -> tuple[bool, str, lis
             "clause_no": source.get("clause_no"), "title": source.get("title"), "agreement_type": source["agreement_type"],
             "document_id": source.get("document_id"), "page": source.get("page"),
             "document_title": source.get("document_title"),
-            "quote": quote, "quote_matches": quote_matches(quote, source["text"]),
+            "quote": quote, "quote_matches": quote_matches(quote, source_text(source)),
         })
         if source.get("pending"):
             warnings.append(f"Clause {source['clause_no']} has suggested changes that nobody has confirmed yet.")
     if found and not any(s["quote_matches"] for s in used):
         warnings.append(NO_PROOF)
     known = {s.get("clause_no") for s in sources.values()}
-    all_text = "\n".join(s["text"] for s in sources.values())
+    all_text = "\n".join(source_text(s) for s in sources.values())
     for number in clause_numbers_in(text):
         if number not in known and number not in all_text:
             warnings.append(f"Clause {number} is mentioned but was not among the texts found. Check it.")

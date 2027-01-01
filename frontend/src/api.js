@@ -71,7 +71,8 @@ export const ATTACHMENT_TYPES = {
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
 };
 // Sends one file with a letter (one request, up to 25 MB).
-export const uploadAttachment = (projectId, incomingId, file) => uploadFile(`/projects/${projectId}/incoming/${incomingId}/attachments`, file,
+export const uploadAttachment = (projectId, incomingId, file, { reference = false } = {}) => uploadFile(
+  `/projects/${projectId}/incoming/${incomingId}/attachments${reference ? '?reference=1' : ''}`, file,
   ATTACHMENT_TYPES[file.name.split('.').pop().toLowerCase()] ?? 'application/pdf');
 export const uploadPdf = (path, file) => uploadFile(path, file, 'application/pdf');
 function uploadFile(path, file, type) {

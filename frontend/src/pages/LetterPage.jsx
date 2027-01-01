@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { PARTY_TEXT, api, formatDate, formatDateTime, pdfPageLink, today } from '../api.js';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
+import { ReferenceFiles } from '../components/ReferenceFiles.jsx';
 import { LetterChat } from '../components/LetterChat.jsx';
 import { SendLetter } from '../components/SendLetter.jsx';
 import { Icon, Loading, Menu, Modal, PageHead, Progress, useDialogs } from '../components/ui.jsx';
@@ -26,6 +27,7 @@ export function LetterPage() {
   const [form, setForm] = useState(null);
   const [dirty, setDirty] = useState(false);
   const [instructions, setInstructions] = useState('');
+  const [sending, setSending] = useState(false); // reference files on their way
   const [issue, setIssue] = useState(null); // { letter_no, letter_date } while the issue box is open
   const [error, setError] = useState(null);
 
@@ -186,7 +188,8 @@ export function LetterPage() {
   const blanks = (form.body.match(/\[_+\]/g) || []).length;
   const stage = ['draft', 'approved', 'issued'].indexOf(letter.status);
   const documents = letter.related.filter((r) => r.kind === 'document');
-  const earlier = letter.related.filter((r) => r.kind !== 'document');
+  const earlier = letter.related.filter((r) => !['document', 'reference'].includes(r.kind));
+  const references = letter.related.filter((r) => r.kind === 'reference');
   const busy = drafting || changing; // the AI's text would overwrite what is typed
   const off = locked || busy;
 
@@ -295,6 +298,14 @@ export function LetterPage() {
               {letter.incoming.body && <details><summary>Read it here</summary><div className="clause-text">{letter.incoming.body}</div></details>}
             </section>
           )}
+          {references.length > 0 && (
+            <section className="card">
+              <h2>Reference files considered</h2>
+              <ul className="plain-list">
+                {references.map((r) => <li key={r.id}><a href={`/api/projects/${projectId}/attachments/${r.id}/file`} target="_blank" rel="noreferrer">{r.label}</a></li>)}
+              </ul>
+            </section>
+          )}
           {documents.length > 0 && (
             <section className="card">
               <h2>Other documents considered</h2>
@@ -328,7 +339,7 @@ export function LetterPage() {
                 {letter.clauses.map((c) => (
                   <li key={c.id}>
                     {c.document_title
-                      ? (c.document_id ? <a href={pdfPageLink(projectId, c.document_id)} target="_blank" rel="noreferrer">{c.document_title}</a> : <>{c.document_title} (deleted)</>)
+                      ? (c.reference_id ? <a href={`/api/projects/${projectId}/attachments/${c.reference_id}/file`} target="_blank" rel="noreferrer">{c.document_title}</a> : c.document_id ? <a href={pdfPageLink(projectId, c.document_id)} target="_blank" rel="noreferrer">{c.document_title}</a> : <>{c.document_title} (deleted)</>)
                       : <Link to={`/projects/${projectId}/clauses?agreement_type=${letter.agreement_type || 'client_contractor'}&clause_no=${encodeURIComponent(c.clause_no ?? '')}`}>Clause {c.clause_no ?? '?'}</Link>}
                     {c.page_from && c.document_id && <> · <a href={pdfPageLink(projectId, c.document_id, c.page_from)} target="_blank" rel="noreferrer">Page {c.page_from}</a></>}
                     {c.quoted_text && (
@@ -346,7 +357,8 @@ export function LetterPage() {
             <section className="card stack">
               <h2 style={{ margin: 0 }}>{letter.version_no ? 'Start again with a new draft' : 'Draft with AI'}</h2>
               <textarea aria-label="Instructions for the draft" rows="3" placeholder="Your instructions for the whole letter (optional)" value={instructions} onChange={(e) => setInstructions(e.target.value)} />
-              <button className="secondary" onClick={() => action('redraft', { instructions: instructions || null }, 'A new draft is being written')}><Icon name="spark" />Write {letter.version_no ? 'a new' : 'the'} draft</button>
+              {letter.incoming_id && <ReferenceFiles projectId={projectId} incomingId={letter.incoming_id} onBusy={setSending} />}
+              <button className="secondary" disabled={sending} onClick={() => action('redraft', { instructions: instructions || null }, 'A new draft is being written')}><Icon name="spark" />Write {letter.version_no ? 'a new' : 'the'} draft</button>
               {letter.version_no > 0 && <p className="hint">The AI writes the whole letter again. The current text is kept as an earlier version.</p>}
             </section>
           )}

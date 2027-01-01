@@ -25,31 +25,41 @@ class AiClient:
         self.conn = conn
         self.api_key = api_key if api_key is not None else os.environ.get("OPENROUTER_API_KEY", "")
         self.model = model or os.environ.get("OPENROUTER_MODEL") or DEFAULT_MODEL
+        # A stronger model only for writing letters; searching and questions stay on the cheaper one.
+        self.draft_model = os.environ.get("OPENROUTER_DRAFT_MODEL") or self.model
 
     @property
     def configured(self) -> bool:
         return bool(self.api_key)
 
     def chat_json(self, system: str, user: str, *, job: dict | None = None, user_id: int | None = None,
-                  max_tokens: int = 3000, temperature: float = 0.2) -> dict:
+                  max_tokens: int = 3000, temperature: float = 0.2, model: str | None = None) -> dict:
         """Sends one request and returns the answer parsed as a JSON object."""
         if not self.configured:
             raise AiError("AI is not set up: OPENROUTER_API_KEY is missing in ai-worker/.env")
         body = {
-            "model": self.model,
+            "model": model or self.model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "temperature": temperature,
             "max_tokens": max_tokens,
             "response_format": {"type": "json_object"},
             "usage": {"include": True},  # OpenRouter then returns the cost
         }
-        data = self._post(body)
-        self._record_usage(data, job, user_id)
-        try:
-            content = data["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as error:
-            raise AiError(f"Unexpected AI answer: {str(data)[:300]}") from error
-        return parse_json_answer(content)
+        for attempt in (1, 2):  # an answer that was cut off or is not JSON is asked for once more
+            data = self._post(body)
+            self._record_usage(data, job, user_id)
+            try:
+                choice = data["choices"][0]
+                content = choice["message"]["content"]
+            except (KeyError, IndexError, TypeError) as error:
+                raise AiError(f"Unexpected AI answer: {str(data)[:300]}") from error
+            try:
+                return parse_json_answer(content)
+            except AiError:
+                if attempt == 2:
+                    raise
+                if choice.get("finish_reason") == "length":
+                    body["max_tokens"] = max_tokens * 2
 
     def _post(self, body: dict) -> dict:
         request = urllib.request.Request(

@@ -46,7 +46,7 @@ export async function getIncoming(projectId, incomingId) {
 lettersRouter.get('/incoming', async (req, res) => {
   const { rows } = await query(
     `SELECT i.id, i.from_party, i.sender_name, i.subject, i.reference_no, i.letter_date, i.received_date, i.created_at,
-            (SELECT count(*)::int FROM attachments t WHERE t.incoming_id = i.id) AS attachment_count,
+            (SELECT count(*)::int FROM attachments t WHERE t.incoming_id = i.id AND NOT t.is_reference) AS attachment_count,
             (SELECT json_agg(json_build_object('id', l.id, 'status', l.status, 'letter_no', l.letter_no) ORDER BY l.id)
                FROM letters l WHERE l.incoming_id = i.id) AS replies
      FROM incoming i WHERE i.project_id = $1 ORDER BY coalesce(i.received_date, i.letter_date, i.created_at::date) DESC, i.id DESC`,
@@ -72,7 +72,7 @@ lettersRouter.post('/incoming', async (req, res) => {
 async function incomingDetails(projectId, incomingId) {
   const incoming = await getIncoming(projectId, incomingId);
   const [{ rows: attachments }, { rows: replies }] = await Promise.all([
-    query(`SELECT id, file_name, size_bytes, status, left(text, 400) AS preview, created_at
+    query(`SELECT id, file_name, size_bytes, status, is_reference, left(text, 400) AS preview, created_at
            FROM attachments WHERE incoming_id = $1 ORDER BY id`, [incomingId]),
     query(`SELECT id, status, letter_no, subject, created_at FROM letters WHERE incoming_id = $1 ORDER BY id`, [incomingId]),
   ]);
@@ -106,6 +106,7 @@ lettersRouter.delete('/incoming/:incomingId', async (req, res) => {
 });
 
 // Attachments (PDF, picture, Word, Excel; up to 25 MB) come in one request with the file name in a header.
+// ?reference=1: not part of the letter, but a file the user adds for the AI to use in the reply.
 lettersRouter.post(
   '/incoming/:incomingId/attachments',
   express.raw({ type: Object.values(KINDS), limit: MAX_ATTACHMENT_BYTES }),
@@ -123,6 +124,7 @@ lettersRouter.post(
     const relPath = await storeFile(req.projectId, 'attachments', kind, req.body);
     const row = await transaction((client) => addAttachment(client, {
       projectId: req.projectId, incomingId: incoming.id, fileName, relPath, kind, size: req.body.length,
+      isReference: req.query.reference === '1',
     })).catch(async (error) => {
       await removeFiles([relPath]);
       throw error;
@@ -257,10 +259,12 @@ export async function letterDetails(projectId, letterId) {
     ? await query(
       `SELECT lc.id, lc.clause_id, lc.clause_no, lc.quoted_text, lc.quote_matches, lc.problem,
               lc.document_title, coalesce(c.page_from, lc.page_no) AS page_from, c.page_to,
-              coalesce(c.document_id, lc.document_id) AS document_id, c.source
+              coalesce(c.document_id, lc.document_id) AS document_id, c.source,
+              (SELECT max(t.id) FROM attachments t WHERE lc.document_id IS NULL AND t.incoming_id = $2 AND t.is_reference
+                  AND t.file_name = lc.document_title) AS reference_id
        FROM letter_clauses lc LEFT JOIN clauses c ON c.id = lc.clause_id
        WHERE lc.letter_version_id = $1 ORDER BY lc.id`,
-      [latest.id],
+      [latest.id, letter.incoming_id],
     )
     : { rows: [] };
   const incoming = letter.incoming_id ? await getIncoming(projectId, letter.incoming_id) : null;
