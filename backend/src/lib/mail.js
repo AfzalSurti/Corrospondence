@@ -141,14 +141,48 @@ function summary(m) {
 }
 const SUMMARY = { uid: true, envelope: true, internalDate: true, flags: true, bodyStructure: true };
 
-// One page of the mailbox, newest first. q uses Gmail's own search (words, from:, has:attachment ...).
-export function listMessages(account, { box, q, offset }) {
+// The filters in Gmail's own search language, so they cover the whole mailbox.
+// Dates are days in India, both included.
+const dayStart = (date, days = 0) => Date.parse(`${date}T00:00:00+05:30`) / 1000 + days * 86_400;
+export function gmailSearch({ q = '', from = '', senders, since, until, files, unread }) {
+  const name = from.replace(/[(){}"\s]+/g, ' ').trim();
+  const terms = [
+    name && `from:(${name})`,
+    senders && `{${senders.map((a) => `from:${a}`).join(' ')}}`,
+    since && `after:${dayStart(since) - 1}`,
+    until && `before:${dayStart(until, 1)}`,
+    files && 'has:attachment',
+    unread && 'is:unread',
+  ].filter(Boolean);
+  // In brackets, so that an OR in the typed words does not reach the filters.
+  return [q && terms.length ? `(${q})` : q, ...terms].filter(Boolean).join(' ');
+}
+
+// Which emails of the mailbox have one of these Message-IDs?
+async function uidsOf(client, messageIds) {
+  const ids = messageIds.map((id) => /^<([^\s<>(){}"]+)>$/.exec(id)?.[1]).filter(Boolean);
+  const found = new Set();
+  for (let i = 0; i < ids.length; i += 40) {
+    const gmraw = `{${ids.slice(i, i + 40).map((id) => `rfc822msgid:${id}`).join(' ')}}`;
+    for (const uid of (await client.search({ gmraw }, { uid: true })) || []) found.add(uid);
+  }
+  return found;
+}
+
+// One page of the mailbox, newest first. filters.q uses Gmail's own search (words, from:, has:attachment ...).
+// only: { ids, inside } keeps the emails with these Message-IDs (inside) or all others.
+export function listMessages(account, { box, offset, filters = {}, only = null }) {
+  const search = gmailSearch(filters);
   return withMailbox(account, box, async (client) => {
     let range;
     let total;
-    if (q) {
-      const what = client.capabilities.has('X-GM-EXT-1') ? { gmraw: q } : { or: [{ subject: q }, { from: q }, { body: q }] };
-      const uids = (await client.search(what, { uid: true })) || [];
+    const bySearch = Boolean(search || only);
+    if (bySearch) {
+      let uids = (await client.search(search ? { gmraw: search } : { all: true }, { uid: true })) || [];
+      if (only) {
+        const known = await uidsOf(client, only.ids);
+        uids = uids.filter((uid) => known.has(uid) === only.inside);
+      }
       total = uids.length;
       range = uids.sort((a, b) => b - a).slice(offset, offset + PAGE).join(',');
     } else {
@@ -157,7 +191,7 @@ export function listMessages(account, { box, q, offset }) {
       range = last >= 1 ? `${Math.max(1, last - PAGE + 1)}:${last}` : '';
     }
     const messages = [];
-    if (range) for await (const m of client.fetch(range, SUMMARY, { uid: Boolean(q) })) messages.push(summary(m));
+    if (range) for await (const m of client.fetch(range, SUMMARY, { uid: bySearch })) messages.push(summary(m));
     messages.sort((a, b) => b.uid - a.uid);
     return { messages, total, uid_validity: String(client.mailbox.uidValidity) };
   });

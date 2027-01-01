@@ -65,7 +65,7 @@ export async function startFakeGmail({ email, messages, others = {}, smtpFails =
     }
     if (upper.startsWith('UID SEARCH')) {
       const text = /X-GM-RAW "?([^"]*)"?/i.exec(rest)?.[1].toLowerCase() ?? '';
-      const found = messages.filter((m) => `${m.subject} ${m.from.address}`.toLowerCase().includes(text)).map((m) => m.uid);
+      const found = messages.filter((m) => matches(m, text)).map((m) => m.uid);
       return socket.write(`* SEARCH ${found.join(' ')}\r\n${tag} OK done\r\n`);
     }
     if (/^(UID )?FETCH/.test(upper)) {
@@ -78,7 +78,7 @@ export async function startFakeGmail({ email, messages, others = {}, smtpFails =
       messages.forEach((m, i) => {
         if (!wanted(byUid ? m.uid : i + 1)) return;
         const items = [Buffer.from(`UID ${m.uid}`)];
-        if (upper.includes('FLAGS')) items.push(Buffer.from('FLAGS ()'));
+        if (upper.includes('FLAGS')) items.push(Buffer.from(`FLAGS (${m.seen ? '\\Seen' : ''})`));
         if (upper.includes('INTERNALDATE')) items.push(Buffer.from(`INTERNALDATE "${imapDate(m.date)}"`));
         if (upper.includes('ENVELOPE')) items.push(Buffer.from(`ENVELOPE ${envelope(m)}`));
         if (upper.includes('BODYSTRUCTURE')) items.push(Buffer.from(`BODYSTRUCTURE ${structure(m.body)}`));
@@ -129,6 +129,24 @@ export async function startFakeGmail({ email, messages, others = {}, smtpFails =
   };
 }
 
+// The part of Gmail's search language that the software writes: the filters, and plain words.
+function matches(m, search) {
+  const sender = `${m.from.name} ${m.from.address}`.toLowerCase();
+  const one = (term) => {
+    const [, key, value] = /^(\w+):(.*)$/.exec(term) ?? [];
+    if (key === 'from') return value.replace(/[()]/g, '').split(' ').every((w) => sender.includes(w));
+    if (key === 'after') return Date.parse(m.date) / 1000 > Number(value);
+    if (key === 'before') return Date.parse(m.date) / 1000 < Number(value);
+    if (key === 'rfc822msgid') return m.messageId.toLowerCase() === `<${value}>`;
+    if (term === 'has:attachment') return Boolean(m.body.children?.some((p) => p.name && !p.inline));
+    if (term === 'is:unread') return !m.seen;
+    return `${m.subject} ${sender}`.toLowerCase().includes(term.replace(/^\(|\)$/g, ''));
+  };
+  const filters = search.match(/\{[^}]*\}|from:\([^)]*\)|(?:from|after|before|has|is):\S+/g) ?? [];
+  const words = filters.reduce((s, f) => s.replace(f, ''), search).trim();
+  return [...filters, words].every((f) => (f.startsWith('{') ? f.slice(1, -1).split(' ').some(one) : one(f)));
+}
+
 function imapDate(date) {
   const d = new Date(date);
   const [, day, month, year, time] = /(\d\d) (\w{3}) (\d{4}) ([\d:]{8})/.exec(d.toUTCString());
@@ -141,7 +159,7 @@ export const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAA
 export function sampleMessages({ pdf = PDF } = {}) {
   return [
     {
-      uid: 11, date: '2026-12-20T06:00:00Z', subject: 'Weekly offers', messageId: '<news@shop.example>',
+      uid: 11, seen: true, date: '2026-12-20T06:00:00Z', subject: 'Weekly offers', messageId: '<news@shop.example>',
       from: { name: 'Shop', address: 'news@shop.example' }, to: ['ae.project@gmail.com'],
       body: { type: 'text/html', data: '<html><head><style>p{color:red}</style><title>x</title></head><body><p>Hello&nbsp;&amp; welcome</p><script>alert(1)</script><table><tr><td>A</td><td>B</td></tr></table>5 &lt; 6</body></html>' },
     },

@@ -6,10 +6,13 @@
    Choose from Gmail. Choose an account that is already connected, or enter a Gmail address and its
    **app password** (the page shows how to get one). A project can have several accounts, and one account
    can serve many projects.
-2. **Bring in a letter.** Open an email, tick the attachments, say who it is from, then
+2. **Find the email.** The list shows the sender's email, the mailbox it came into and the date. With several
+   accounts, "All mailboxes" shows them together. Filters: sender, Authority or Contractor (by the emails entered
+   in the project), dates, with files, unread, and brought in or not. They search the whole mailbox in Gmail.
+3. **Bring in a letter.** Open an email, tick the attachments, say who it is from, then
    "Bring in and draft reply". "Enter received letter" (by hand) works as before.
-3. **Check.** Sender, letter number and dates are filled in where the email states them.
-4. **Send.** After the letter is approved and issued: add the signed PDF, press "Send by email", check, send.
+4. **Check.** Sender, letter number and dates are filled in where the email states them.
+5. **Send.** After the letter is approved and issued: add the signed PDF, press "Send by email", check, send.
 
 Everyone who can open a project, and the admin, can read the mailbox connected to it and send from it.
 Use a project mailbox, not a private one.

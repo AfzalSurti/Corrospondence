@@ -135,4 +135,12 @@ export function partyOf(address, parties) {
   return same.length === 1 ? same[0].type : null;
 }
 
+// The other way round, for the filter: the addresses and domains that partyOf() counts as this party.
+export function sendersOf(type, parties) {
+  const domains = (p) => emailsIn(p.email).map((e) => e.split('@')[1]).filter((d) => !PUBLIC_MAIL.has(d));
+  const own = parties.filter((p) => p.type === type);
+  const others = new Set(parties.filter((p) => p.type !== type && p.type !== 'ae_firm').flatMap(domains));
+  return [...new Set([...own.flatMap((p) => emailsIn(p.email)), ...own.flatMap(domains).filter((d) => !others.has(d))])];
+}
+
 export const emailsIn = (text) => [...new Set((String(text ?? '').toLowerCase().match(/[a-z0-9._%+'-]{1,64}@[a-z0-9.-]{1,190}\.[a-z]{2,24}/g)) ?? [])];

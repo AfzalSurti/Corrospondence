@@ -197,6 +197,37 @@ test('a refused email is shown as not sent; a broken connection as unknown', asy
   assert.deepEqual((await asha.get(url)).body.emails.map((e) => e.status), ['unknown', 'failed', 'sent']);
 });
 
+test('the list can be filtered, in the whole mailbox', async () => {
+  const uids = async (filter) => (await asha.get(`${mail}/messages?${new URLSearchParams(filter)}`).expect(200)).body.messages.map((m) => m.uid);
+  assert.deepEqual(await uids({ from: 'Project Director' }), [12]);
+  assert.deepEqual(await uids({ from: 'PM@sample-infra.in' }), [15]);
+  assert.deepEqual(await uids({ party: 'contractor' }), [15]); // another address of the contractor's company
+  assert.deepEqual(await uids({ party: 'authority' }), [12]);
+  assert.deepEqual(await uids({ files: 1 }), [15]);
+  assert.deepEqual(await uids({ unread: 1 }), [15, 12]);
+  // 24 December 20:00 UTC is already the 25th in India.
+  assert.deepEqual(await uids({ since: '2026-12-25', until: '2026-12-25' }), [12]);
+  assert.deepEqual(await uids({ until: '2026-12-24' }), [11]);
+  assert.deepEqual(await uids({ letter: 'yes' }), [15, 12]);
+  assert.deepEqual(await uids({ letter: 'no' }), [11]);
+  assert.deepEqual(await uids({ letter: 'yes', party: 'contractor', q: 'cos-02' }), [15]);
+  assert.deepEqual(await uids({ letter: 'no', unread: 1 }), []);
+  const { messages } = (await asha.get(`${mail}/messages`)).body;
+  assert.deepEqual(messages.map((m) => [m.party, m.unread]), [['contractor', true], ['authority', true], [null, false]]);
+  assert.deepEqual((await asha.get(mail)).body.known_senders, ['authority', 'contractor']);
+  for (const bad of ['since=2026-13-01', 'since=2026-12-26&until=2026-12-25', 'party=ae_firm', 'letter=maybe']) await asha.get(`${mail}/messages?${bad}`).expect(400);
+  await asha.get(`/api/projects/${otherId}/mail/messages?party=contractor`).expect(400); // no account, no email known
+});
+
+test('what is typed in a filter can not become another search', async () => {
+  const { gmailSearch } = await import('../src/lib/mail.js');
+  assert.equal(gmailSearch({}), '');
+  assert.equal(gmailSearch({ q: 'a OR b' }), 'a OR b');
+  assert.equal(gmailSearch({ q: 'a OR b', unread: '1' }), '(a OR b) is:unread');
+  assert.equal(gmailSearch({ from: 'x) OR {in:trash} "' }), 'from:(x OR in:trash)');
+  assert.equal(gmailSearch({ senders: ['a@b.in', 'b.in'], since: '2026-12-25', until: '2026-12-25' }), '{from:a@b.in from:b.in} after:1798136999 before:1798223400');
+});
+
 test('several accounts in one project: each has its own mailbox, and the reply leaves from the right one', async () => {
   const added = (await asha.post(`${mail}/accounts`).send({ email: SECOND, app_password: APP_PASSWORD }).expect(200)).body;
   assert.deepEqual(added.accounts.map((a) => a.email), [EMAIL, SECOND]);

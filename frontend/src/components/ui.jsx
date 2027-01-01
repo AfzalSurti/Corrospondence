@@ -29,6 +29,7 @@ const PATHS = {
   swap: 'M4 8h15M15 4l4 4-4 4M20 16H5M9 12l-4 4 4 4',
   home: 'M4 11l8-7 8 7v9h-5.5v-6h-5v6H4z',
   spark: 'M12 3l2 6.5 6.5 2.5-6.5 2.5L12 21l-2-6.5L3.5 12 10 9.5z',
+  filter: 'M4 6h16M7 12h10M10 18h4',
   dots: 'M5 12h.01M12 12h.01M19 12h.01',
   lock: 'M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3',
 };

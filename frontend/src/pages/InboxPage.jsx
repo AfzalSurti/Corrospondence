@@ -1,17 +1,18 @@
 // The project's Gmail: find a received email, read it, and bring it in as a received letter.
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
 import { PARTY_TEXT, api, formatBytes, formatDateTime } from '../api.js';
 import { ConnectMail, MailAccounts, removeQuestion } from '../components/ConnectMail.jsx';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
 import { Empty, Icon, Loading, Modal, PageHead, useDialogs } from '../components/ui.jsx';
+import { MailFilters, countFilters, readFilters } from '../components/MailFilters.jsx';
 import { useApi, useProject } from '../hooks.js';
 
 export function InboxPage() {
   const { projectId } = useParams();
   const { confirm, toast } = useDialogs();
   const [state, reload, error] = useApi(`/projects/${projectId}/mail`);
-  const [params, setParams] = useSearchParams(); // ?account=3, so Back returns to the same mailbox
+  const [params, setParams] = useSearchParams(); // mailbox and filters, so Back returns to the same list
   const [managing, setManaging] = useState(false);
   const [adding, setAdding] = useState(false);
   const [failed, setFailed] = useState(null);
@@ -38,28 +39,31 @@ export function InboxPage() {
   }
 
   const accounts = state?.accounts ?? [];
-  const account = accounts.find((a) => String(a.id) === params.get('account')) ?? accounts[0];
+  const chosen = accounts.find((a) => String(a.id) === params.get('account'));
+  const shown = chosen ? [chosen] : accounts;
+  const filters = readFilters(params);
+  // Empty values leave the address of the page.
+  const change = (values) => setParams((old) => new URLSearchParams(Object.entries({ ...Object.fromEntries(old), ...values }).filter(([, v]) => v)), { replace: true });
   return (
     <>
-      <PageHead title={state && !account ? 'Connect Gmail' : 'Letters from Gmail'} back={{ to: `/projects/${projectId}/letters`, label: 'Letters' }}
-        intro={account ? undefined : 'Bring received letters in from Gmail, with their attachments, and send your replies from here.'}>
-        {account && <button className="secondary" onClick={() => setManaging(true)}><Icon name="mail" />Gmail accounts</button>}
+      <PageHead title={state && !accounts.length ? 'Connect Gmail' : 'Letters from Gmail'} back={{ to: `/projects/${projectId}/letters`, label: 'Letters' }}
+        intro={accounts.length ? undefined : 'Bring received letters in from Gmail, with their attachments, and send your replies from here.'}>
+        {accounts.length > 0 && <button className="secondary" onClick={() => setManaging(true)}><Icon name="mail" />Gmail accounts</button>}
       </PageHead>
       <ErrorMessage error={error ?? failed} />
       {!state && !error && <Loading />}
-      {state && !account && <section className="card"><ConnectMail state={state} connect={connect} /></section>}
-      {account && (
+      {state && !accounts.length && <section className="card"><ConnectMail state={state} connect={connect} /></section>}
+      {accounts.length > 1 && (
         <div className="mailbox-pick">
-          {accounts.length > 1 ? (
-            <label>Mailbox
-              <select value={account.id} onChange={(e) => setParams({ account: e.target.value }, { replace: true })}>
-                {accounts.map((a) => <option key={a.id} value={a.id}>{a.email}</option>)}
-              </select>
-            </label>
-          ) : <p className="muted">{account.email}</p>}
+          <label>Mailbox
+            <select value={chosen?.id ?? ''} onChange={(e) => change({ account: e.target.value })}>
+              <option value="">All mailboxes</option>
+              {accounts.map((a) => <option key={a.id} value={a.id}>{a.email}</option>)}
+            </select>
+          </label>
         </div>
       )}
-      {account && <Mailbox key={account.id} projectId={projectId} accountId={account.id} />}
+      {accounts.length > 0 && <Mailbox projectId={projectId} accounts={shown} filters={filters} change={change} knownSenders={state.known_senders} />}
       {managing && !adding && (
         <Modal title="Gmail accounts" onClose={() => setManaging(false)}>
           <MailAccounts accounts={accounts} onRemove={remove} />
@@ -71,70 +75,99 @@ export function InboxPage() {
   );
 }
 
-function Mailbox({ projectId, accountId }) {
-  const [box, setBox] = useState('inbox');
-  const [q, setQ] = useState('');
-  const [searched, setSearched] = useState('');
-  const [state, setState] = useState({ rows: null, total: 0 });
+// One list of the emails of one or several mailboxes, newest first.
+function Mailbox({ projectId, accounts, filters, change, knownSenders }) {
+  const [boxes, setBoxes] = useState(null); // account id -> { rows, next, total, uid_validity, error }
+  const [senders, setSenders] = useState({}); // address -> name, offered in the sender filter
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(null);
   const [open, setOpen] = useState(null); // the email shown in the window
+  const newest = useRef(0); // an answer to an older request is dropped
 
-  // Gmail is asked only when Enter is pressed: every search goes to Google's servers.
-  function load({ offset = 0, isCurrent = () => true } = {}) {
+  const what = new URLSearchParams(Object.entries(filters).filter(([, v]) => v)).toString();
+  const ids = accounts.map((a) => a.id).join();
+
+  async function load(before = null) {
+    const request = ++newest.current;
     setBusy(true);
-    setError(null);
-    const params = new URLSearchParams({ account_id: accountId, box, offset, ...(searched && { q: searched }) });
-    return api(`/projects/${projectId}/mail/messages?${params}`)
-      .then((r) => isCurrent() && setState((s) => {
-        const seen = new Set(offset ? s.rows.map((m) => m.uid) : []); // new mail moves the pages by one
-        return { ...r, rows: [...(offset ? s.rows : []), ...r.messages.filter((m) => !seen.has(m.uid))], next: offset + r.messages.length };
-      }))
-      .catch((err) => isCurrent() && setError(err))
-      .finally(() => isCurrent() && setBusy(false));
+    const parts = await Promise.all(accounts.map(async ({ id }) => {
+      const old = before?.[id];
+      if (old && !old.error && old.next >= old.total) return [id, old];
+      const rows = old?.rows ?? [];
+      try {
+        const r = await api(`/projects/${projectId}/mail/messages?${what}&account_id=${id}&offset=${old?.next ?? 0}`);
+        const seen = new Set(rows.map((m) => m.uid)); // new mail moves the pages by one
+        return [id, { rows: [...rows, ...r.messages.filter((m) => !seen.has(m.uid))], next: (old?.next ?? 0) + r.messages.length, total: r.messages.length ? r.total : 0, uid_validity: r.uid_validity }];
+      } catch (error) {
+        return [id, { rows, next: 0, total: 0, ...old, error }];
+      }
+    }));
+    if (request !== newest.current) return;
+    setBoxes(Object.fromEntries(parts));
+    setSenders((s) => Object.assign({}, s, ...parts.flatMap(([, b]) => b.rows.filter((m) => m.from).map((m) => ({ [m.from.address]: m.from.name })))));
+    setBusy(false);
   }
   useEffect(() => {
-    let current = true;
-    setState({ rows: null, total: 0 });
-    load({ isCurrent: () => current });
-    return () => { current = false; };
-  }, [projectId, box, searched]);
+    setBoxes(null);
+    load();
+    return () => { newest.current += 1; };
+  }, [projectId, ids, what]);
 
-  const { rows, total, next } = state;
+  const loaded = boxes ? accounts.filter((a) => boxes[a.id]).map((a) => ({ account: a, ...boxes[a.id] })) : [];
+  const more = loaded.filter((b) => b.next < b.total);
+  let rows = loaded.flatMap((b) => b.rows.map((m) => ({ ...m, account: b.account, uid_validity: b.uid_validity })));
+  if (accounts.length > 1) {
+    // Show only as far back as every mailbox is loaded; otherwise older pages would add emails in the middle.
+    const from = more.map((b) => b.rows.at(-1)?.date ?? '').sort().at(-1) ?? '';
+    rows = rows.filter((m) => m.date >= from).sort((a, b) => b.date.localeCompare(a.date));
+  }
+  const failed = loaded.filter((b) => b.error);
+  const filtered = Boolean(filters.q) || countFilters(filters) > 0;
   return (
     <section className="card flush">
-      <form className="toolbar" onSubmit={(e) => { e.preventDefault(); if (q.trim() === searched) load(); else setSearched(q.trim()); }}>
-        <div className="search">
-          <Icon name="search" />
-          <input type="search" aria-label="Search the mailbox" placeholder="Search Gmail, e.g. a letter number or from:name" value={q}
-            onChange={(e) => { setQ(e.target.value); if (!e.target.value) setSearched(''); }} />
+      <MailFilters filters={filters} change={change} refresh={() => load()} busy={busy} senders={senders} knownSenders={knownSenders} />
+      {failed.map((b) => (
+        <div key={b.account.id} style={{ padding: '0 24px' }}>
+          {accounts.length > 1 && <strong>{b.account.email}</strong>}
+          <ErrorMessage error={b.error} />
         </div>
-        <button type="submit" className="secondary" disabled={busy}>{q.trim() && q.trim() !== searched ? 'Search' : 'Refresh'}</button>
-        <div className="segments">
-          {[['inbox', 'Inbox'], ['all', 'All mail']].map(([k, v]) => <button type="button" key={k} aria-pressed={box === k} onClick={() => setBox(k)}>{v}</button>)}
-        </div>
-      </form>
-      {error && <div style={{ padding: '0 24px' }}><ErrorMessage error={error} /></div>}
-      {!rows && !error && <Loading>Reading Gmail…</Loading>}
-      {rows?.length === 0 && <Empty icon="mail" title={searched ? 'No email found' : 'No emails here'}>{searched ? 'Try other words, or search in “All mail”.' : 'New emails appear after you press Refresh.'}</Empty>}
-      {rows?.length > 0 && (
-        <ul className="mail-list">
-          {rows.map((m) => (
-            <li key={m.uid}>
-              <button type="button" className={m.unread ? 'unread' : ''} onClick={() => setOpen(m)}>
-                <span className="who">{m.from?.name || m.from?.address || 'Unknown sender'}</span>
-                <span className="what">
-                  <strong>{m.subject || 'No subject'}</strong>
-                  {m.files.length > 0 && <span className="muted small"><Icon name="file" size={16} />{m.files.length === 1 ? m.files[0] : `${m.files.length} files: ${m.files.join(', ')}`}</span>}
-                </span>
-                <span className="when">{formatDateTime(m.date)}{m.incoming_id && <span className="status good">Brought in</span>}</span>
-              </button>
-            </li>
-          ))}
-        </ul>
+      ))}
+      {!boxes && <Loading>Reading Gmail…</Loading>}
+      {boxes && !rows.length && failed.length < loaded.length && (
+        <Empty icon="mail" title={filtered ? 'No email found' : 'No emails here'}>
+          {filtered ? `Change the words or the filters${filters.box ? '' : ', or look in “All mail”'}.` : 'New emails appear after you press Refresh.'}
+        </Empty>
       )}
-      {rows && next < total && <div className="more"><button className="secondary" disabled={busy} onClick={() => load({ offset: next })}>{busy ? 'Loading…' : 'Show older'}</button><span className="muted">{rows.length} of {total}</span></div>}
-      {open && <Email projectId={projectId} accountId={accountId} box={box} uidValidity={state.uid_validity} row={open} onClose={() => setOpen(null)} />}
+      {rows.length > 0 && (
+        <>
+          <div className="mail-head" aria-hidden="true"><span>From</span><span>Subject and files</span><span>Received in</span><span>Date</span></div>
+          <ul className="mail-list">
+            {rows.map((m) => (
+              <li key={`${m.account.id} ${m.uid}`}>
+                <button type="button" className={m.unread ? 'unread' : ''} onClick={() => setOpen(m)}>
+                  <span className="from">
+                    <span className="who">{m.from?.name || m.from?.address || 'Unknown sender'}</span>
+                    {m.from?.name && <span className="muted small">{m.from.address}</span>}
+                    {m.party && <span className="status">{PARTY_TEXT[m.party]}</span>}
+                  </span>
+                  <span className="what">
+                    <strong>{m.subject || 'No subject'}</strong>
+                    {m.files.length > 0 && <span className="muted small"><Icon name="file" size={16} />{m.files.length === 1 ? m.files[0] : `${m.files.length} files: ${m.files.join(', ')}`}</span>}
+                  </span>
+                  <span className="into"><span className="only-phone">Received in </span>{m.account.email}</span>
+                  <span className="when">{formatDateTime(m.date)}{m.incoming_id && <span className="status good">Brought in</span>}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {more.length > 0 && (
+        <div className="more">
+          <button className="secondary" disabled={busy} onClick={() => load(boxes)}>{busy ? 'Loading…' : 'Show older'}</button>
+          <span className="muted">{rows.length} of {loaded.reduce((n, b) => n + b.total, 0)}</span>
+        </div>
+      )}
+      {open && <Email projectId={projectId} accountId={open.account.id} box={filters.box || 'inbox'} uidValidity={open.uid_validity} row={open} onClose={() => setOpen(null)} />}
     </section>
   );
 }
@@ -194,7 +227,7 @@ function Email({ projectId, accountId, box, uidValidity, row, onClose }) {
   const already = mail?.incoming_id ?? row.incoming_id;
   return (
     <Modal wide title={row.subject || 'No subject'} onClose={onClose}>
-      <p className="muted" style={{ marginBottom: 12 }}>{row.from?.name} {row.from?.address && `<${row.from.address}>`}<br />{formatDateTime(row.date)}</p>
+      <p className="muted" style={{ marginBottom: 12 }}>{row.from?.name} {row.from?.address && `<${row.from.address}>`}<br />{formatDateTime(row.date)}, received in {row.account.email}</p>
       <ErrorMessage error={error} />
       {!mail && !error && <Loading>Opening the email…</Loading>}
       {mail && (

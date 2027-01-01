@@ -354,16 +354,26 @@ details .clause-text { max-height: 360px; overflow: auto; margin-bottom: 12px; f
 .mailbox-pick { margin-bottom: 16px; }
 .mailbox-pick label { max-width: 380px; }
 .mail-list { list-style: none; margin: 0; padding: 0; }
-.mail-list button { display: grid; grid-template-columns: 190px minmax(0, 1fr) auto; gap: 16px; align-items: start; width: 100%; min-height: 0; padding: 14px 24px; border: 0; border-top: 1px solid var(--line); border-radius: 0; background: none; color: var(--ink); font-weight: 400; text-align: left; white-space: normal; }
+.mail-filters .toolbar { padding: 20px 24px 16px; }
+.mail-filters .count { margin-left: 6px; }
+.filter-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px 14px; align-items: end; padding: 0 24px 18px; }
+.filter-row .wide { grid-column: span 2; }
+.filter-checks { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; }
+.mail-head, .mail-list button { display: grid; grid-template-columns: 230px minmax(0, 1fr) 190px 150px; gap: 16px; }
+.mail-head { padding: 10px 24px; border-top: 1px solid var(--line); color: var(--muted); font-size: 0.875rem; font-weight: 600; }
+.only-phone { display: none; }
+.mail-list button { align-items: start; width: 100%; min-height: 0; padding: 14px 24px; border: 0; border-top: 1px solid var(--line); border-radius: 0; background: none; color: var(--ink); font-weight: 400; text-align: left; white-space: normal; }
 .mail-list button:hover { background: #f7faf8; }
 .mail-list button:focus-visible { outline-offset: -3px; }
 .mail-list li:last-child button { border-radius: 0 0 12px 12px; }
 .mail-list strong { font-weight: 500; overflow-wrap: anywhere; }
 .mail-list .unread strong, .mail-list .unread .who { font-weight: 700; }
-.mail-list .who { overflow-wrap: anywhere; }
+.mail-list .from { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; }
+.mail-list .from span, .mail-list .into { overflow-wrap: anywhere; }
+.mail-list .into { color: var(--muted); font-size: 0.875rem; }
 .mail-list .what .small { display: flex; gap: 6px; align-items: center; overflow-wrap: anywhere; }
 .mail-list .what .icon { flex: none; }
-.mail-list .when { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; color: var(--muted); font-size: 0.875rem; }
+.mail-list .when { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; color: var(--muted); font-size: 0.875rem; }
 .mail-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 42vh; overflow: auto; padding: 14px 16px; border: 1px solid var(--line); border-radius: 8px; }
 .letter-facts { grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr)); }
 .mail-file { padding: 5px 0; }
@@ -371,9 +381,22 @@ details .clause-text { max-height: 360px; overflow: auto; margin-bottom: 12px; f
 .file-button { flex-direction: row; position: relative; overflow: hidden; cursor: pointer; }
 .file-button:focus-within { outline: 2px solid var(--green); outline-offset: 2px; }
 .file-button input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+@media (max-width: 1100px) {
+  .mail-head, .mail-list button { grid-template-columns: 200px minmax(0, 1fr) 150px; }
+  .mail-head span:nth-child(3) { display: none; }
+  .mail-list .into { grid-column: 2; grid-row: 2; }
+  .mail-list .from { grid-row: 1 / span 2; }
+  .mail-list .only-phone { display: inline; }
+}
 @media (max-width: 760px) {
   .connect-mail { grid-template-columns: minmax(0, 1fr); gap: 20px; }
-  .mail-list button { grid-template-columns: minmax(0, 1fr); gap: 2px; padding: 12px 16px; }
+  .mail-head { display: none; }
+  .mail-list .into, .mail-list .from { grid-area: auto; }
+  .mail-list button { grid-template-columns: minmax(0, 1fr); gap: 4px; padding: 12px 16px; }
+  .only-phone { display: inline; }
+  .mail-filters .toolbar, .filter-row { padding-inline: 16px; }
+  .filter-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .filter-row .wide { grid-column: 1 / -1; }
   .mail-list .when { flex-direction: row; align-items: center; }
 }
 

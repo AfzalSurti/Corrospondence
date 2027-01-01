@@ -15,7 +15,7 @@ import { HttpError, badRequest, notFound } from '../lib/errors.js';
 import { logActivity } from '../lib/activity.js';
 import { KINDS, addAttachment, kindByContent, plainFileName, removeFiles, sendStoredFile, storeFile } from '../lib/files.js';
 import { canSend, checkLogin, listMessages, readMessage, sendMail } from '../lib/mail.js';
-import { emailsIn, partyOf, subjectFacts } from '../lib/mailtext.js';
+import { emailsIn, partyOf, sendersOf, subjectFacts } from '../lib/mailtext.js';
 import { decrypt, encrypt } from '../lib/secrets.js';
 import { parseId } from '../middleware/auth.js';
 import { getIncoming, getLetter, letterWordFile } from './letters.js';
@@ -39,6 +39,8 @@ async function choices(user) {
   return rows;
 }
 
+const partyEmails = async (projectId) => (await query('SELECT type, email FROM parties WHERE project_id = $1', [projectId])).rows;
+
 // The project's accounts, first connected first.
 async function connected(projectId) {
   const { rows } = await query(
@@ -57,8 +59,11 @@ async function openAccount(projectId, accountId) {
 }
 
 async function mailState(req, extra = {}) {
-  const [accounts, all] = await Promise.all([connected(req.projectId), choices(req.user)]);
-  return { ready: Boolean(config.mailKey), accounts: accounts.map(({ id, email }) => ({ id, email })), choices: all, ...extra };
+  const [accounts, all, parties] = await Promise.all([connected(req.projectId), choices(req.user), partyEmails(req.projectId)]);
+  return {
+    ready: Boolean(config.mailKey), accounts: accounts.map(({ id, email }) => ({ id, email })), choices: all,
+    known_senders: ['authority', 'contractor'].filter((type) => sendersOf(type, parties).length), ...extra,
+  };
 }
 
 // Every try is a login at Gmail, which blocks an address after too many wrong ones.
@@ -147,17 +152,32 @@ mailRouter.delete('/mail/accounts/:accountId', async (req, res) => {
 const box = z.enum(['inbox', 'all']).default('inbox');
 const accountId = z.coerce.number().int().positive().optional();
 
+const words = z.string().trim().max(200).transform((v) => v.replace(/[\r\n]/g, ' ')).default('');
+const filterDay = z.string().date('Enter a full date').optional();
+const yes = z.literal('1').optional();
+const listQuery = z.object({
+  box, account_id: accountId, offset: z.coerce.number().int().min(0).max(1_000_000).default(0),
+  q: words, from: words, party: z.enum(['authority', 'contractor']).optional(),
+  since: filterDay, until: filterDay, files: yes, unread: yes,
+  letter: z.enum(['no', 'yes']).optional(), // not brought in yet, or brought in
+});
+
 mailRouter.get('/mail/messages', async (req, res) => {
-  const q = z.object({
-    box, account_id: accountId, q: z.string().trim().max(200).default(''), offset: z.coerce.number().int().min(0).max(1_000_000).default(0),
-  }).parse(req.query);
-  const account = await openAccount(req.projectId, q.account_id);
-  const result = await listMessages(account, { box: q.box, offset: q.offset, q: q.q.replace(/[\r\n]/g, ' ') });
-  // Which of them are already letters of this project?
-  const { rows } = await query('SELECT id, mail_message_id FROM incoming WHERE project_id = $1 AND mail_message_id = ANY ($2)',
-    [req.projectId, result.messages.map((m) => m.message_id).filter(Boolean)]);
+  const { box: from, account_id: chosen, offset, party, letter, ...filters } = listQuery.parse(req.query);
+  if (filters.since && filters.until && filters.since > filters.until) throw badRequest('The first date is after the last date');
+  const [account, parties] = await Promise.all([openAccount(req.projectId, chosen), partyEmails(req.projectId)]);
+  if (party) {
+    filters.senders = sendersOf(party, parties);
+    if (!filters.senders.length) throw badRequest('Enter the email of this party under “Edit details” of the project first');
+  }
+  const { rows } = await query('SELECT id, mail_message_id FROM incoming WHERE project_id = $1 AND mail_message_id IS NOT NULL', [req.projectId]);
   const known = new Map(rows.map((r) => [r.mail_message_id, r.id]));
-  res.json({ ...result, email: account.email, messages: result.messages.map(({ message_id: id, ...m }) => ({ ...m, incoming_id: known.get(id) ?? null })) });
+  const result = await listMessages(account, { box: from, offset, filters, only: letter ? { ids: [...known.keys()], inside: letter === 'yes' } : null });
+  res.json({
+    ...result,
+    email: account.email,
+    messages: result.messages.map(({ message_id: id, ...m }) => ({ ...m, party: partyOf(m.from?.address, parties), incoming_id: known.get(id) ?? null })),
+  });
 });
 
 const messageQuery = z.object({ box, account_id: accountId, uid_validity: z.string().regex(/^\d{1,20}$/).optional() });
@@ -170,9 +190,9 @@ const parseUid = (value) => {
 mailRouter.get('/mail/messages/:uid', async (req, res) => {
   const { box: from, account_id: chosen, uid_validity: uidValidity } = messageQuery.parse(req.query);
   const message = await readMessage(await openAccount(req.projectId, chosen), { box: from, uid: parseUid(req.params.uid), uidValidity });
-  const [{ rows }, { rows: parties }, facts] = await Promise.all([
+  const [{ rows }, parties, facts] = await Promise.all([
     query('SELECT id FROM incoming WHERE project_id = $1 AND mail_message_id = $2', [req.projectId, message.message_id]),
-    query('SELECT type, email FROM parties WHERE project_id = $1', [req.projectId]),
+    partyEmails(req.projectId),
     emailFacts(req.projectId, message),
   ]);
   const { message_id: _, ...shown } = message;
@@ -212,8 +232,8 @@ mailRouter.post('/mail/messages/:uid/import', async (req, res) => {
   const mail = await readMessage(account, { box: body.box, uid: parseUid(req.params.uid), uidValidity: body.uid_validity },
     (f) => chosen.has(f.part) && f.readable && !f.too_big);
 
-  const [{ rows: parties }, found] = await Promise.all([
-    query('SELECT type, email FROM parties WHERE project_id = $1', [req.projectId]),
+  const [parties, found] = await Promise.all([
+    partyEmails(req.projectId),
     emailFacts(req.projectId, mail),
   ]);
   // What the user corrected in the window counts; an emptied box stays empty.
