@@ -8,6 +8,7 @@ import { config } from '../config.js';
 import { forbidden } from '../lib/errors.js';
 import { logActivity } from '../lib/activity.js';
 import { loadProject } from '../middleware/auth.js';
+import { deleteUnusedAccounts } from './mail.js';
 import { TODAY_SQL } from './deadlines.js';
 
 export const projectsRouter = Router();
@@ -157,7 +158,11 @@ projectsRouter.patch('/:projectId', loadProject, async (req, res) => {
 // Deleting removes the project, its records and its stored files. Admin only.
 projectsRouter.delete('/:projectId', loadProject, async (req, res) => {
   if (req.user.role !== 'admin') throw forbidden('Only an admin can delete a project');
-  const { rows } = await query('DELETE FROM projects WHERE id = $1 RETURNING name, code', [req.projectId]);
+  const { rows } = await transaction(async (client) => {
+    const deleted = await client.query('DELETE FROM projects WHERE id = $1 RETURNING name, code', [req.projectId]);
+    await deleteUnusedAccounts(client);
+    return deleted;
+  });
   await logActivity({ userId: req.user.id, action: 'project_deleted', details: { project_id: req.projectId, ...rows[0] } });
   // Agreements and letter attachments are all kept under storage/files/<project id>/.
   await fs.rm(path.join(config.storageDir, 'files', String(req.projectId)), { recursive: true, force: true });

@@ -10,6 +10,7 @@ import { APP_PASSWORD, PDF, sampleMessages, startFakeGmail } from './fake-gmail.
 import { startTestServer } from './helpers.js';
 
 const EMAIL = 'ae.project@gmail.com';
+const SECOND = 'site.office@gmail.com';
 let s, gmail, asha, ravi, admin, projectId, otherId, mail;
 let smtpAnswer = null;
 
@@ -21,7 +22,7 @@ async function login(email) {
 }
 
 before(async () => {
-  gmail = await startFakeGmail({ email: EMAIL, messages: sampleMessages(), smtpFails: () => smtpAnswer });
+  gmail = await startFakeGmail({ email: EMAIL, messages: sampleMessages(), others: { [SECOND]: sampleMessages().slice(1, 2) }, smtpFails: () => smtpAnswer });
   Object.assign(process.env, gmail.env, { MAIL_KEY: 'ab'.repeat(32) });
   s = await startTestServer();
   await s.addUser('Asha', 'asha@test.in');
@@ -41,17 +42,17 @@ after(async () => {
 });
 
 test('wrong passwords are refused and nothing is stored', async () => {
-  let r = await asha.put(mail).send({ email: EMAIL, app_password: 'my own password 1' }).expect(400);
+  let r = await asha.post(`${mail}/accounts`).send({ email: EMAIL, app_password: 'my own password 1' }).expect(400);
   assert.match(r.body.error, /16 letters/);
-  r = await asha.put(mail).send({ email: EMAIL, app_password: 'wrong'.repeat(3) + 'x' }).expect(424);
+  r = await asha.post(`${mail}/accounts`).send({ email: EMAIL, app_password: 'wrong'.repeat(3) + 'x' }).expect(424);
   assert.match(r.body.error, /did not accept the app password/);
   assert.equal((await s.db.query('SELECT 1 FROM mail_accounts')).rowCount, 0);
   await asha.get(`${mail}/messages`).expect(400);
 });
 
 test('connecting stores the app password only encrypted and never sends it back', async () => {
-  const r = await asha.put(mail).send({ email: ' AE.Project@gmail.com ', app_password: 'abcd efgh ijkl mnop' }).expect(200);
-  assert.equal(r.body.account.email, EMAIL);
+  const r = await asha.post(`${mail}/accounts`).send({ email: ' AE.Project@gmail.com ', app_password: 'abcd efgh ijkl mnop' }).expect(200);
+  assert.equal(r.body.accounts[0].email, EMAIL);
   assert.equal(r.body.can_send, true);
   const { rows } = await s.db.query('SELECT * FROM mail_accounts');
   assert.ok(!JSON.stringify(rows).includes(APP_PASSWORD));
@@ -67,9 +68,9 @@ test('only people of the project reach the mailbox; an account is offered only t
   for (const url of [mail, `${mail}/messages`, `${mail}/messages/15`]) await ravi.get(url).expect(404);
   await ravi.post(`${mail}/messages/15/import`).send({ parts: [] }).expect(404);
   const raviProject = (await ravi.post('/api/projects').send({ name: 'R' })).body.id;
-  const account = (await asha.get(mail)).body.account.id;
+  const account = (await asha.get(mail)).body.accounts[0].id;
   assert.deepEqual((await ravi.get(`/api/projects/${raviProject}/mail`)).body.choices, []);
-  await ravi.put(`/api/projects/${raviProject}/mail`).send({ account_id: account }).expect(404);
+  await ravi.post(`/api/projects/${raviProject}/mail/accounts`).send({ account_id: account }).expect(404);
   assert.equal((await admin.get(`/api/projects/${raviProject}/mail`)).body.choices.length, 1);
 });
 
@@ -142,8 +143,10 @@ test('the same email is never brought in twice, also not at the same moment', as
 });
 
 let letterId;
-const sendBody = (more) => ({ request_id: crypto.randomUUID(), to: ['pm@sample-infra.in'], cc: [], subject: 'Re: x', body: 'Attached.', attach_word: true, ...more });
+let accountId;
+const sendBody = (more) => ({ request_id: crypto.randomUUID(), account_id: accountId, to: ['pm@sample-infra.in'], cc: [], subject: 'Re: x', body: 'Attached.', attach_word: true, ...more });
 test('only an issued letter can be sent', async () => {
+  accountId = (await asha.get(mail)).body.accounts[0].id;
   letterId = (await asha.post(`/api/projects/${projectId}/letters`).send({ incoming_id: incomingId, draft_with_ai: false, subject: 'COS-02', body: 'Text.' })).body.id;
   const url = `/api/projects/${projectId}/letters/${letterId}`;
   await asha.post(`${url}/email`).send(sendBody()).expect(400);
@@ -194,20 +197,79 @@ test('a refused email is shown as not sent; a broken connection as unknown', asy
   assert.deepEqual((await asha.get(url)).body.emails.map((e) => e.status), ['unknown', 'failed', 'sent']);
 });
 
+test('several accounts in one project: each has its own mailbox, and the reply leaves from the right one', async () => {
+  const added = (await asha.post(`${mail}/accounts`).send({ email: SECOND, app_password: APP_PASSWORD }).expect(200)).body;
+  assert.deepEqual(added.accounts.map((a) => a.email), [EMAIL, SECOND]);
+  await asha.post(`${mail}/accounts`).send({ account_id: added.accounts[1].id }).expect(200); // twice changes nothing
+  const second = added.accounts[1].id;
+  const list = (await asha.get(`${mail}/messages?account_id=${second}`).expect(200)).body;
+  assert.deepEqual([list.email, list.messages.map((m) => m.uid)], [SECOND, [12]]);
+  assert.ok(list.messages[0].incoming_id, 'the same email, already brought in from the first mailbox');
+  assert.equal((await asha.get(`${mail}/messages`)).body.total, 3);
+
+  const project = (await asha.post('/api/projects').send({ name: 'P3' })).body.id;
+  const base = `/api/projects/${project}`;
+  await asha.get(`${base}/mail/messages?account_id=${second}`).expect(400);
+  for (const id of [accountId, second]) await asha.post(`${base}/mail/accounts`).send({ account_id: id }).expect(200);
+  const incoming = (await asha.post(`${base}/mail/messages/12/import`).send({ account_id: second, parts: [], from_party: 'authority' }).expect(201)).body.id;
+  const letter = `${base}/letters/${(await asha.post(`${base}/letters`).send({ incoming_id: incoming, draft_with_ai: false, subject: 'S', body: 'T' })).body.id}`;
+  await asha.post(`${letter}/approve`).expect(200);
+  await asha.post(`${letter}/issue`).send({ letter_no: 'AE/9', letter_date: '2026-12-30' }).expect(200);
+  const window = (await asha.get(`${letter}/email`)).body;
+  assert.equal(window.suggested.account_id, second);
+  assert.deepEqual(window.suggested.cc_choices, []); // our own addresses are not offered
+  await asha.post(`${letter}/email`).send(sendBody({ account_id: 999999 })).expect(404);
+  await asha.post(`${letter}/email`).send(sendBody({ account_id: second })).expect(200);
+  assert.equal(gmail.log.sent.at(-1).from, SECOND);
+
+  await asha.delete(`${mail}/accounts/${second}`).expect(200);
+  assert.deepEqual((await asha.get(mail)).body.accounts.map((a) => a.email), [EMAIL]);
+  await asha.get(`${mail}/messages?account_id=${second}`).expect(404);
+  await admin.delete(base).expect(200); // the last project with this account: its password goes too
+  assert.deepEqual((await s.db.query('SELECT email FROM mail_accounts')).rows, [{ email: EMAIL }]);
+});
+
+test('a new project can check an account before it exists; nothing is stored', async () => {
+  await asha.post('/api/mail-accounts/check').send({ email: SECOND, app_password: 'x'.repeat(16) }).expect(424);
+  const r = await asha.post('/api/mail-accounts/check').send({ email: SECOND, app_password: 'abcd efgh ijkl mnop' }).expect(200);
+  assert.deepEqual(r.body, { email: SECOND, can_send: true });
+  assert.equal((await s.db.query('SELECT 1 FROM mail_accounts')).rowCount, 1);
+  assert.deepEqual((await asha.get('/api/mail-accounts')).body.choices.map((c) => c.email), [EMAIL]);
+  assert.deepEqual((await ravi.get('/api/mail-accounts')).body.choices, []);
+  await request(s.app).get('/api/mail-accounts').expect(401);
+});
+
 test('one account for two projects; the password is deleted with its last project', async () => {
   const other = `/api/projects/${otherId}/mail`;
   const { choices } = (await asha.get(other)).body;
   assert.deepEqual(choices.map((c) => [c.email, c.project_count]), [[EMAIL, 1]]);
-  await asha.put(other).send({ account_id: choices[0].id }).expect(200);
+  await asha.post(`${other}/accounts`).send({ account_id: choices[0].id }).expect(200);
   assert.equal((await asha.get(`${other}/messages`)).body.messages[0].incoming_id, null); // letters stay with their own project
   const chosen = await asha.post(`${other}/messages/15/import`).send({ parts: [], from_party: 'authority' }).expect(201);
   const row = (await asha.get(`/api/projects/${otherId}/incoming/${chosen.body.id}`)).body;
   assert.deepEqual([row.from_party, row.agreement_type], ['authority', 'client_ae']);
-  await asha.delete(mail).expect(200);
+  await asha.delete(`${mail}/accounts/${accountId}`).expect(200);
   assert.equal((await s.db.query('SELECT 1 FROM mail_accounts')).rowCount, 1);
   await asha.get(`${mail}/messages`).expect(400);
-  await asha.delete(other).expect(200);
+  await asha.delete(`${other}/accounts/${accountId}`).expect(200);
   assert.equal((await s.db.query('SELECT 1 FROM mail_accounts')).rowCount, 0);
+});
+
+test('accounts connected before version 6 of the database stay connected', async () => {
+  const sql = await fs.readFile(new URL('../../database/migrations/006_mail_accounts.sql', import.meta.url), 'utf8');
+  const client = await (await import('../src/db.js')).pool.connect();
+  try {
+    await client.query(`BEGIN; CREATE SCHEMA old; SET LOCAL search_path = old;
+      CREATE TABLE mail_accounts (id bigint PRIMARY KEY); CREATE TABLE incoming (id bigint);
+      CREATE TABLE projects (id bigint PRIMARY KEY, mail_account_id bigint REFERENCES mail_accounts (id));
+      INSERT INTO mail_accounts VALUES (5); INSERT INTO projects VALUES (1, 5), (2, NULL), (3, 5)`);
+    await client.query(sql);
+    const { rows } = await client.query('SELECT project_id::int AS p, mail_account_id::int AS m FROM project_mail_accounts ORDER BY 1');
+    assert.deepEqual(rows, [{ p: 1, m: 5 }, { p: 3, m: 5 }]);
+  } finally {
+    await client.query('ROLLBACK');
+    client.release();
+  }
 });
 
 test('files typed in by hand: pictures and Word files are accepted, programs are not', async () => {

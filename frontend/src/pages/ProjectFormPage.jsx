@@ -3,8 +3,9 @@ import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { api } from '../api.js';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
-import { Loading, PageHead, useDialogs } from '../components/ui.jsx';
-import { clearDraft, readDraft, useKeepDraft, useProject, useUnsavedWarning } from '../hooks.js';
+import { ConnectMail, MailAccounts, removeQuestion } from '../components/ConnectMail.jsx';
+import { Icon, Loading, Modal, PageHead, useDialogs } from '../components/ui.jsx';
+import { clearDraft, readDraft, useApi, useKeepDraft, useProject, useUnsavedWarning } from '../hooks.js';
 
 const PROJECT_FIELDS = [
   ['code', 'Project code', 'e.g. GSAE2601R'],
@@ -86,12 +87,17 @@ export function ProjectFormPage() {
   const { projectId } = useParams();
   const navigate = useNavigate();
   const [, reloadProject] = useProject();
-  const { toast } = useDialogs();
+  const { confirm, toast } = useDialogs();
   const draftName = `project-${projectId ?? 'new'}`;
   const [base, setBase] = useState(projectId ? undefined : 'new'); // the saved values, as text
   const [form, setForm] = useState(projectId ? null : () => readDraft(draftName, 'new') ?? emptyForm());
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
+  // Gmail accounts. On an existing project they are added at once. For a new project they wait in
+  // newMail until it is created; with their app passwords, so never in the kept draft.
+  const [mail, reloadMail, mailError] = useApi(projectId ? `/projects/${projectId}/mail` : '/mail-accounts');
+  const [newMail, setNewMail] = useState([]); // { email, body }
+  const [adding, setAdding] = useState(false);
 
   useEffect(() => {
     if (!projectId) return;
@@ -105,7 +111,7 @@ export function ProjectFormPage() {
   }, [projectId, draftName, toast]);
   const changed = Boolean(form) && JSON.stringify(form) !== (projectId ? base : JSON.stringify(emptyForm()));
   useKeepDraft(draftName, base, form, changed);
-  useUnsavedWarning(changed && !busy);
+  useUnsavedWarning((changed || newMail.length > 0) && !busy);
 
   if (!form) return error ? <ErrorMessage error={error} /> : <Loading />;
 
@@ -121,6 +127,26 @@ export function ProjectFormPage() {
     else navigate(to, { replace: true });
   }
 
+  async function connectMail(body, email) {
+    let result;
+    if (projectId) {
+      result = await api(`/projects/${projectId}/mail/accounts`, { method: 'POST', body });
+      reloadMail();
+    } else {
+      if (body.app_password && newMail.some((m) => m.email === email)) throw new Error('This account is already in the list');
+      if (body.app_password) result = await api('/mail-accounts/check', { method: 'POST', body });
+      setNewMail((list) => [...list, { email, body }]);
+    }
+    setAdding(false);
+    return result;
+  }
+  async function removeMail(a) {
+    if (!projectId) return setNewMail((list) => list.filter((m) => m.email !== a.email));
+    if (!(await confirm(removeQuestion(a.email)))) return undefined;
+    await api(`/projects/${projectId}/mail/accounts/${a.id}`, { method: 'DELETE' }).catch(setError);
+    return reloadMail();
+  }
+
   async function submit(e) {
     e.preventDefault();
     setBusy(true);
@@ -129,9 +155,14 @@ export function ProjectFormPage() {
       const saved = projectId
         ? await api(`/projects/${projectId}`, { method: 'PATCH', body: toBody(form) })
         : await api('/projects', { method: 'POST', body: toBody(form) });
-      reloadProject();
       clearDraft(draftName);
-      leave(`/projects/${saved.id}`);
+      const missed = [];
+      for (const m of newMail) {
+        await api(`/projects/${saved.id}/mail/accounts`, { method: 'POST', body: m.body }).catch(() => missed.push(m.email));
+      }
+      reloadProject();
+      if (missed.length) toast(`The project is saved, but ${missed.join(', ')} could not be connected. Add it again here.`);
+      leave(`/projects/${saved.id}${missed.length ? '/mail' : ''}`);
     } catch (err) {
       setError(err);
       setBusy(false);
@@ -154,7 +185,9 @@ export function ProjectFormPage() {
     </section>
   );
 
+  const accounts = projectId ? mail?.accounts ?? [] : newMail;
   return (
+    <>
     <form onSubmit={submit}>
       <PageHead
         title={projectId ? 'Edit project' : 'New project'}
@@ -164,6 +197,15 @@ export function ProjectFormPage() {
       <ErrorMessage error={error} />
       {section('project', 'Project', 'The name and code appear in the project list.',
         <div className="grid">{PROJECT_FIELDS.map((f) => field(f, form[f[0]], set(f[0])))}</div>)}
+      {section('mail', 'Gmail', 'Received letters are brought in from these accounts, and replies are sent from them. You can add more than one.',
+        <div className="stack">
+          <ErrorMessage error={mailError} />
+          {accounts.length > 0 ? <MailAccounts accounts={accounts} onRemove={removeMail} /> : <p className="muted">No Gmail account yet.</p>}
+          <div className="actions">
+            <button type="button" className="secondary" disabled={!mail} onClick={() => setAdding(true)}><Icon name="plus" />{accounts.length ? 'Add another Gmail account' : 'Add Gmail account'}</button>
+          </div>
+          {!projectId && accounts.length > 0 && <p className="hint">Connected when you press “Create project”.</p>}
+        </div>)}
       {section('contract', 'Contract', 'Main figures from the contractor agreement.',
         <div className="grid">{CONTRACT_FIELDS.map((f) => field(f, form[f[0]], set(f[0])))}</div>)}
       {PARTIES.map(([type, title, hint]) => section(type, title, hint,
@@ -186,5 +228,11 @@ export function ProjectFormPage() {
         <button type="button" className="secondary" onClick={() => { clearDraft(draftName); leave(projectId ? `/projects/${projectId}` : '/'); }}>Cancel</button>
       </div>
     </form>
+    {adding && (
+      <Modal wide title="Add a Gmail account" onClose={() => setAdding(false)}>
+        <ConnectMail state={{ ...mail, accounts }} connect={connectMail} onCancel={() => setAdding(false)} />
+      </Modal>
+    )}
+    </>
   );
 }

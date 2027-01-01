@@ -1,56 +1,77 @@
 // The project's Gmail: find a received email, read it, and bring it in as a received letter.
 import { useEffect, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
 import { PARTY_TEXT, api, formatBytes, formatDateTime } from '../api.js';
-import { ConnectMail } from '../components/ConnectMail.jsx';
+import { ConnectMail, MailAccounts, removeQuestion } from '../components/ConnectMail.jsx';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
-import { Empty, Icon, Loading, Menu, Modal, PageHead, useDialogs } from '../components/ui.jsx';
+import { Empty, Icon, Loading, Modal, PageHead, useDialogs } from '../components/ui.jsx';
 import { useApi, useProject } from '../hooks.js';
 
 export function InboxPage() {
   const { projectId } = useParams();
   const { confirm, toast } = useDialogs();
   const [state, reload, error] = useApi(`/projects/${projectId}/mail`);
-  const [changing, setChanging] = useState(false);
+  const [params, setParams] = useSearchParams(); // ?account=3, so Back returns to the same mailbox
+  const [managing, setManaging] = useState(false);
+  const [adding, setAdding] = useState(false);
   const [failed, setFailed] = useState(null);
 
-  async function disconnect() {
-    if (!(await confirm({
-      title: `Disconnect ${state.account.email}?`,
-      text: 'Letters already brought in stay. The app password is deleted here when no other project uses this account.',
-      action: 'Disconnect', danger: true,
-    }))) return;
+  async function connect(body, email) {
+    const next = await api(`/projects/${projectId}/mail/accounts`, { method: 'POST', body });
+    await reload();
+    setAdding(false);
+    setManaging(false);
+    setParams({ account: next.accounts.find((a) => a.email === email)?.id ?? '' }, { replace: true });
+    return next;
+  }
+  async function remove(a) {
+    if (!(await confirm(removeQuestion(a.email)))) return;
+    setFailed(null);
     try {
-      await api(`/projects/${projectId}/mail`, { method: 'DELETE' });
-      toast('Disconnected');
+      await api(`/projects/${projectId}/mail/accounts/${a.id}`, { method: 'DELETE' });
+      toast(`${a.email} is removed`);
+      setManaging(false);
       reload();
     } catch (err) {
       setFailed(err);
     }
   }
 
-  const account = state?.account;
-  const connect = !account || changing;
+  const accounts = state?.accounts ?? [];
+  const account = accounts.find((a) => String(a.id) === params.get('account')) ?? accounts[0];
   return (
     <>
-      <PageHead title={connect ? 'Connect Gmail' : 'Letters from Gmail'} back={{ to: `/projects/${projectId}/letters`, label: 'Letters' }}
-        intro={connect ? 'Bring received letters in from Gmail, with their attachments, and send your replies from here.' : account.email}>
-        {!connect && <Menu label="Gmail account" items={[{ label: 'Use another account', onClick: () => setChanging(true) }, { label: 'Disconnect', danger: true, onClick: disconnect }]} />}
+      <PageHead title={state && !account ? 'Connect Gmail' : 'Letters from Gmail'} back={{ to: `/projects/${projectId}/letters`, label: 'Letters' }}
+        intro={account ? undefined : 'Bring received letters in from Gmail, with their attachments, and send your replies from here.'}>
+        {account && <button className="secondary" onClick={() => setManaging(true)}><Icon name="mail" />Gmail accounts</button>}
       </PageHead>
       <ErrorMessage error={error ?? failed} />
       {!state && !error && <Loading />}
-      {state && connect && (
-        <section className="card">
-          <ConnectMail projectId={projectId} state={state} onCancel={changing ? () => setChanging(false) : undefined}
-            onDone={() => { setChanging(false); reload(); }} />
-        </section>
+      {state && !account && <section className="card"><ConnectMail state={state} connect={connect} /></section>}
+      {account && (
+        <div className="mailbox-pick">
+          {accounts.length > 1 ? (
+            <label>Mailbox
+              <select value={account.id} onChange={(e) => setParams({ account: e.target.value }, { replace: true })}>
+                {accounts.map((a) => <option key={a.id} value={a.id}>{a.email}</option>)}
+              </select>
+            </label>
+          ) : <p className="muted">{account.email}</p>}
+        </div>
       )}
-      {account && !changing && <Mailbox key={account.id} projectId={projectId} />}
+      {account && <Mailbox key={account.id} projectId={projectId} accountId={account.id} />}
+      {managing && !adding && (
+        <Modal title="Gmail accounts" onClose={() => setManaging(false)}>
+          <MailAccounts accounts={accounts} onRemove={remove} />
+          <div className="actions" style={{ marginTop: 16 }}><button onClick={() => setAdding(true)}><Icon name="plus" />Add another account</button></div>
+        </Modal>
+      )}
+      {adding && <Modal wide title="Add a Gmail account" onClose={() => setAdding(false)}><ConnectMail state={state} connect={connect} onCancel={() => setAdding(false)} /></Modal>}
     </>
   );
 }
 
-function Mailbox({ projectId }) {
+function Mailbox({ projectId, accountId }) {
   const [box, setBox] = useState('inbox');
   const [q, setQ] = useState('');
   const [searched, setSearched] = useState('');
@@ -63,7 +84,7 @@ function Mailbox({ projectId }) {
   function load({ offset = 0, isCurrent = () => true } = {}) {
     setBusy(true);
     setError(null);
-    const params = new URLSearchParams({ box, offset, ...(searched && { q: searched }) });
+    const params = new URLSearchParams({ account_id: accountId, box, offset, ...(searched && { q: searched }) });
     return api(`/projects/${projectId}/mail/messages?${params}`)
       .then((r) => isCurrent() && setState((s) => {
         const seen = new Set(offset ? s.rows.map((m) => m.uid) : []); // new mail moves the pages by one
@@ -113,12 +134,12 @@ function Mailbox({ projectId }) {
         </ul>
       )}
       {rows && next < total && <div className="more"><button className="secondary" disabled={busy} onClick={() => load({ offset: next })}>{busy ? 'Loading…' : 'Show older'}</button><span className="muted">{rows.length} of {total}</span></div>}
-      {open && <Email projectId={projectId} box={box} uidValidity={state.uid_validity} row={open} onClose={() => setOpen(null)} />}
+      {open && <Email projectId={projectId} accountId={accountId} box={box} uidValidity={state.uid_validity} row={open} onClose={() => setOpen(null)} />}
     </section>
   );
 }
 
-function Email({ projectId, box, uidValidity, row, onClose }) {
+function Email({ projectId, accountId, box, uidValidity, row, onClose }) {
   const navigate = useNavigate();
   const { toast } = useDialogs();
   const [, reloadProject] = useProject();
@@ -130,7 +151,7 @@ function Email({ projectId, box, uidValidity, row, onClose }) {
 
   useEffect(() => {
     let current = true;
-    api(`/projects/${projectId}/mail/messages/${row.uid}?${new URLSearchParams({ box, uid_validity: uidValidity })}`)
+    api(`/projects/${projectId}/mail/messages/${row.uid}?${new URLSearchParams({ account_id: accountId, box, uid_validity: uidValidity })}`)
       .then((m) => {
         if (!current) return;
         setMail(m);
@@ -139,14 +160,14 @@ function Email({ projectId, box, uidValidity, row, onClose }) {
       })
       .catch((err) => current && setError(err));
     return () => { current = false; };
-  }, [projectId, box, uidValidity, row.uid]);
+  }, [projectId, accountId, box, uidValidity, row.uid]);
 
   async function bringIn(draft) {
     setBusy(draft ? 'draft' : 'import');
     setError(null);
     let id;
     try {
-      const res = await api(`/projects/${projectId}/mail/messages/${row.uid}/import`, { method: 'POST', body: { box, uid_validity: uidValidity, parts: [...parts], from_party: party || null } });
+      const res = await api(`/projects/${projectId}/mail/messages/${row.uid}/import`, { method: 'POST', body: { account_id: accountId, box, uid_validity: uidValidity, parts: [...parts], from_party: party || null } });
       id = res.id;
       reloadProject();
       if (res.skipped.length) toast(`Not brought in, open in Gmail: ${res.skipped.join(', ')}`);

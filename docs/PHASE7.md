@@ -2,8 +2,10 @@
 
 ## Using it
 
-1. **Connect** (Letters → Choose from Gmail). Choose an account that is already connected, or enter a Gmail
-   address and its **app password** (the page shows how to get one). One account can serve many projects.
+1. **Connect** in the project form (Gmail section, when creating or editing a project) or under Letters →
+   Choose from Gmail. Choose an account that is already connected, or enter a Gmail address and its
+   **app password** (the page shows how to get one). A project can have several accounts, and one account
+   can serve many projects.
 2. **Bring in a letter.** Open an email, tick the attachments, say who it is from, then
    "Bring in and draft reply". "Enter received letter" (by hand) works as before.
 3. **Check.** Sender, letter number and dates are filled in where the email states them.
@@ -21,6 +23,8 @@ Use a project mailbox, not a private one.
 | App password | AES-256-GCM with `MAIL_KEY`, tied to its address | A copy of the database alone does not reveal it |
 | Import | Email's Message-ID is unique per project | Pressing twice brings the letter in once |
 | Sending twice | Each window has its own request id, saved before sending | A repeated request does not send a second email |
+| Several accounts | `project_mail_accounts`; the letter remembers its mailbox | The reply goes out from the address the letter came to; the sender can choose another |
+| New project | Account is checked at once, stored only when the project is created | No passwords left behind by forms nobody finished |
 | Lost connection while sending | Shown as "Check Gmail" | The software does not guess that it was or was not sent |
 
 - Attachments read: PDF (scans by OCR), JPG, PNG, DOCX, XLSX, up to 25 MB each. The content decides the type,

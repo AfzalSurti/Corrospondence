@@ -57,7 +57,7 @@ export function SendLetter({ projectId, letterId }) {
           <label className="button secondary file-button"><Icon name="upload" />{adding ? 'Adding…' : 'Add signed PDF'}
             <input type="file" accept="application/pdf,.pdf" multiple disabled={adding} onChange={addSigned} />
           </label>
-          {data.account
+          {data.accounts.length > 0
             ? <button onClick={() => setOpen(true)}><Icon name="mail" />{sent ? 'Send again' : 'Send by email'}</button>
             : <Link className="button" to={`${base}/mail`}><Icon name="mail" />Connect Gmail to send</Link>}
           {data.emails.length > 0 && (
@@ -66,6 +66,7 @@ export function SendLetter({ projectId, letterId }) {
                 <li key={e.id}>
                   <span className={`status ${STATUS[e.status][0]}`}>{STATUS[e.status][1]}</span> <span className="small">{formatDateTime(e.finished_at || e.created_at)}</span>
                   <div className="small">To {[...e.to_emails, ...e.cc_emails].join(', ')}</div>
+                  <div className="muted small">From {e.from_email}</div>
                   <div className="muted small">{e.file_names.join(', ')}{e.sent_by_name && `, by ${e.sent_by_name}`}</div>
                   {e.error && <div className="small danger-text">{e.error}</div>}
                 </li>
@@ -81,8 +82,8 @@ export function SendLetter({ projectId, letterId }) {
 
 function SendWindow({ data, url, again, onClose }) {
   const { toast } = useDialogs();
-  const { suggested, files, account } = data;
-  const [form, setForm] = useState({ to: suggested.to.join(', '), cc: '', subject: suggested.subject, body: suggested.body });
+  const { suggested, files, accounts } = data;
+  const [form, setForm] = useState({ account_id: suggested.account_id, to: suggested.to.join(', '), cc: '', subject: suggested.subject, body: suggested.body });
   const [chosen, setChosen] = useState(new Set(files.map((f) => f.id)));
   const [word, setWord] = useState(files.length === 0);
   const [requestId, setRequestId] = useState(() => crypto.randomUUID());
@@ -109,7 +110,13 @@ function SendWindow({ data, url, again, onClose }) {
     <Modal wide title="Send by email" onClose={busy ? () => {} : onClose}>
       <form className="stack" onSubmit={send}>
         {again && <div className="note warn"><Icon name="alert" /><div>This letter was already sent. Sending again gives the receiver a second email.</div></div>}
-        <p className="muted">From {account.email}</p>
+        {accounts.length > 1 ? (
+          <label>From
+            <select value={form.account_id} onChange={(e) => setForm({ ...form, account_id: Number(e.target.value) })}>
+              {accounts.map((a) => <option key={a.id} value={a.id}>{a.email}</option>)}
+            </select>
+          </label>
+        ) : <p className="muted">From {accounts[0].email}</p>}
         <div className="grid">
           <label>To<input value={form.to} onChange={set('to')} placeholder="name@company.com" required /></label>
           <label>Copy to (Cc)<input value={form.cc} onChange={set('cc')} placeholder="Optional; separate with commas" /></label>

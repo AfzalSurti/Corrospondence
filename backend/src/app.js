@@ -13,7 +13,7 @@ import { documentsRouter } from './routes/documents.js';
 import { clausesRouter } from './routes/clauses.js';
 import { lettersRouter } from './routes/letters.js';
 import { allDeadlinesRouter, deadlinesRouter } from './routes/deadlines.js';
-import { mailRouter } from './routes/mail.js';
+import { mailAccountsRouter, mailRouter } from './routes/mail.js';
 import { questionsRouter } from './routes/questions.js';
 import { loadProject, requireAppHeader, requireLogin } from './middleware/auth.js';
 
@@ -50,6 +50,7 @@ export function createApp() {
   api.use('/', authRouter);
   api.use('/admin', adminRouter);
   api.use('/deadlines', requireLogin, allDeadlinesRouter);
+  api.use('/mail-accounts', requireLogin, mailAccountsRouter);
   api.use('/projects', requireLogin, projectsRouter);
   // Everything inside a project passes the permission check once.
   const inProject = express.Router({ mergeParams: true });

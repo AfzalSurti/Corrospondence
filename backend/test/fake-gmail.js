@@ -25,7 +25,8 @@ function find(node, part) {
 }
 const envelope = (m) => `(${quote(new Date(m.date).toUTCString())} ${quote(word(m.subject))} ${who(m.from)} ${who(m.from)} ${who(m.replyTo ?? m.from)} ${list(m.to)} ${list(m.cc)} NIL NIL ${quote(m.messageId)})`;
 
-export async function startFakeGmail({ email, messages, smtpFails = () => null }) {
+export async function startFakeGmail({ email, messages, others = {}, smtpFails = () => null }) {
+  const boxes = { [email]: messages, ...others }; // address -> its emails; all with the same app password
   const log = { commands: [], logins: 0, sent: [] };
   const sockets = new Set();
   const imap = net.createServer((socket) => {
@@ -47,11 +48,13 @@ export async function startFakeGmail({ email, messages, smtpFails = () => null }
     const [, tag, rest] = /^(\S+) (.*)$/s.exec(line) ?? [];
     if (!tag) return;
     const upper = rest.toUpperCase();
+    const messages = boxes[socket.user] ?? [];
     log.commands.push(upper.startsWith('LOGIN') ? 'LOGIN' : rest);
     const ok = (text = '') => socket.write(`${tag} OK ${text}done\r\n`);
     if (upper.startsWith('LOGIN')) {
       log.logins += 1;
-      if (rest.toLowerCase().includes(email) && rest.includes(APP_PASSWORD)) return ok();
+      socket.user = rest.includes(APP_PASSWORD) ? Object.keys(boxes).find((a) => rest.toLowerCase().includes(a)) : undefined;
+      if (socket.user) return ok();
       return socket.write(`${tag} NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)\r\n`);
     }
     if (upper.startsWith('CAPABILITY')) return socket.write(`* CAPABILITY IMAP4rev1 UIDPLUS SPECIAL-USE X-GM-EXT-1\r\n${tag} OK done\r\n`);
@@ -97,8 +100,8 @@ export async function startFakeGmail({ email, messages, smtpFails = () => null }
   }
   const smtp = new SMTPServer({
     authOptional: false, allowInsecureAuth: true, disabledCommands: ['STARTTLS'], logger: false,
-    onAuth: (auth, session, done) => (auth.username === email && auth.password === APP_PASSWORD
-      ? done(null, { user: email }) : done(Object.assign(new Error('5.7.8 Username and Password not accepted'), { responseCode: 535 }))),
+    onAuth: (auth, session, done) => (auth.username in boxes && auth.password === APP_PASSWORD
+      ? done(null, { user: auth.username }) : done(Object.assign(new Error('5.7.8 Username and Password not accepted'), { responseCode: 535 }))),
     onData(stream, session, done) {
       const chunks = [];
       stream.on('data', (c) => chunks.push(c));

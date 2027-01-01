@@ -333,6 +333,10 @@ details .clause-text { max-height: 360px; overflow: auto; margin-bottom: 12px; f
 .how-to { padding: 18px 20px; border-radius: 10px; background: var(--tint); }
 .how-to ol { margin: 10px 0 12px; padding-left: 22px; }
 .how-to li { margin-bottom: 8px; }
+.mail-account { display: flex; gap: 10px; align-items: center; overflow-wrap: anywhere; }
+.mail-account .icon { flex: none; color: var(--green); }
+.mailbox-pick { margin-bottom: 16px; }
+.mailbox-pick label { max-width: 380px; }
 .mail-list { list-style: none; margin: 0; padding: 0; }
 .mail-list button { display: grid; grid-template-columns: 190px minmax(0, 1fr) auto; gap: 16px; align-items: start; width: 100%; min-height: 0; padding: 14px 24px; border: 0; border-top: 1px solid var(--line); border-radius: 0; background: none; color: var(--ink); font-weight: 400; text-align: left; white-space: normal; }
 .mail-list button:hover { background: #f7faf8; }

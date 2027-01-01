@@ -27,41 +27,39 @@ const MAX_EMAIL_FILES_BYTES = 18 * 1024 * 1024;
 
 const sealedFor = (email) => `mail_accounts:${email}`;
 
-// ---------- The connected account ----------
+// ---------- The connected accounts ----------
 
 // Accounts this user may choose again: the ones they connected themselves (an admin: all).
 async function choices(user) {
   const { rows } = await query(
-    `SELECT m.id, m.email, (SELECT count(*)::int FROM projects p WHERE p.mail_account_id = m.id) AS project_count
+    `SELECT m.id, m.email, (SELECT count(*)::int FROM project_mail_accounts p WHERE p.mail_account_id = m.id) AS project_count
      FROM mail_accounts m WHERE $1 OR m.created_by = $2 ORDER BY m.email`,
     [user.role === 'admin', user.id],
   );
   return rows;
 }
 
+// The project's accounts, first connected first.
 async function connected(projectId) {
   const { rows } = await query(
-    `SELECT m.* FROM projects p JOIN mail_accounts m ON m.id = p.mail_account_id WHERE p.id = $1`, [projectId]);
-  return rows[0] ?? null;
+    `SELECT m.* FROM project_mail_accounts p JOIN mail_accounts m ON m.id = p.mail_account_id
+     WHERE p.project_id = $1 ORDER BY p.created_at, m.id`, [projectId]);
+  return rows;
 }
 
-async function openAccount(projectId) {
-  const account = await connected(projectId);
-  if (!account) throw badRequest('Connect a Gmail account to this project first');
+// The chosen account of this project; without a choice, the first one.
+async function openAccount(projectId, accountId) {
+  const accounts = await connected(projectId);
+  if (!accounts.length) throw badRequest('Connect a Gmail account to this project first');
+  const account = accountId ? accounts.find((a) => a.id === accountId) : accounts[0];
+  if (!account) throw notFound('This Gmail account is not connected to the project any more');
   return { ...account, password: decrypt(account.password_enc, sealedFor(account.email)) };
 }
 
 async function mailState(req, extra = {}) {
-  const account = await connected(req.projectId);
-  return {
-    ready: Boolean(config.mailKey),
-    account: account && { id: account.id, email: account.email },
-    choices: await choices(req.user),
-    ...extra,
-  };
+  const [accounts, all] = await Promise.all([connected(req.projectId), choices(req.user)]);
+  return { ready: Boolean(config.mailKey), accounts: accounts.map(({ id, email }) => ({ id, email })), choices: all, ...extra };
 }
-
-mailRouter.get('/mail', async (req, res) => res.json(await mailState(req)));
 
 // Every try is a login at Gmail, which blocks an address after too many wrong ones.
 const connectLimiter = rateLimit({
@@ -74,72 +72,87 @@ const connectLimiter = rateLimit({
   message: { error: 'Too many failed tries. Wait 15 minutes and check the app password.' },
 });
 
-const connectSchema = z.union([
-  z.object({ account_id: z.number().int().positive() }),
-  z.object({
-    email: z.string().trim().toLowerCase().max(200).email('Enter the full Gmail address'),
-    app_password: z.string().max(100).transform((v) => v.replace(/\s/g, '')),
-  }),
-]);
+const newAccount = z.object({
+  email: z.string().trim().toLowerCase().max(200).email('Enter the full Gmail address'),
+  app_password: z.string().max(100).transform((v) => v.replace(/\s/g, '')),
+});
 
-mailRouter.put('/mail', connectLimiter, async (req, res) => {
-  const body = connectSchema.parse(req.body);
-  if (body.account_id) {
-    if (!(await choices(req.user)).some((c) => c.id === body.account_id)) throw notFound('Account not found');
-    await useAccount(req, body.account_id);
-    return res.json(await mailState(req));
-  }
-  if (!/^[a-z]{16}$/i.test(body.app_password)) {
+// Logs in at Gmail once. Returns the account with its encrypted password, and whether sending works.
+async function tryAccount({ email, app_password: password }) {
+  if (!/^[a-z]{16}$/i.test(password)) {
     throw badRequest('An app password has 16 letters. The normal Gmail password does not work here.');
   }
-  const account = { email: body.email, password: body.app_password };
-  const sealed = encrypt(account.password, sealedFor(account.email)); // first, so a missing key is noticed before the login
-  const [, sending] = await Promise.all([checkLogin(account), canSend(account)]);
-  // Whoever has the right app password may use the address; the newest password is kept.
-  const { rows } = await query(
-    `INSERT INTO mail_accounts (email, password_enc, created_by) VALUES ($1, $2, $3)
-     ON CONFLICT (lower(email)) DO UPDATE SET password_enc = EXCLUDED.password_enc, updated_at = now(),
-       created_by = coalesce(mail_accounts.created_by, EXCLUDED.created_by) RETURNING id`,
-    [account.email, sealed, req.user.id],
-  );
-  await useAccount(req, rows[0].id);
+  const sealed = encrypt(password, sealedFor(email)); // first, so a missing key is noticed before the login
+  const [, sending] = await Promise.all([checkLogin({ email, password }), canSend({ email, password })]);
+  return { email, sealed, sending };
+}
+
+// For a project that is still being typed in: nothing is stored until the project is created.
+export const mailAccountsRouter = Router();
+mailAccountsRouter.get('/', async (req, res) => res.json({ ready: Boolean(config.mailKey), accounts: [], choices: await choices(req.user) }));
+mailAccountsRouter.post('/check', connectLimiter, async (req, res) => {
+  const { email, sending } = await tryAccount(newAccount.parse(req.body));
+  res.json({ email, can_send: sending });
+});
+
+mailRouter.get('/mail', async (req, res) => res.json(await mailState(req)));
+
+mailRouter.post('/mail/accounts', connectLimiter, async (req, res) => {
+  const body = z.union([z.object({ account_id: z.number().int().positive() }), newAccount]).parse(req.body);
+  if (body.account_id) {
+    const known = (await choices(req.user)).find((c) => c.id === body.account_id);
+    if (!known) throw notFound('Account not found');
+    await transaction((client) => addToProject(client, req, known));
+    return res.json(await mailState(req));
+  }
+  const { email, sealed, sending } = await tryAccount(body);
+  await transaction(async (client) => {
+    // Whoever has the right app password may use the address; the newest password is kept.
+    const { rows } = await client.query(
+      `INSERT INTO mail_accounts (email, password_enc, created_by) VALUES ($1, $2, $3)
+       ON CONFLICT (lower(email)) DO UPDATE SET password_enc = EXCLUDED.password_enc, updated_at = now(),
+         created_by = coalesce(mail_accounts.created_by, EXCLUDED.created_by) RETURNING id, email`,
+      [email, sealed, req.user.id],
+    );
+    await addToProject(client, req, rows[0]);
+  });
   res.json(await mailState(req, { can_send: sending }));
 });
 
-// Puts an account (or none) on the project. A password no project uses any more is deleted.
-async function useAccount(req, accountId) {
-  await transaction(async (client) => {
-    const { rows } = await client.query(
-      `SELECT p.mail_account_id AS id, m.email FROM projects p LEFT JOIN mail_accounts m ON m.id = p.mail_account_id
-       WHERE p.id = $1 FOR UPDATE OF p`, [req.projectId]);
-    const old = rows[0];
-    if (old.id === accountId) return;
-    await client.query('UPDATE projects SET mail_account_id = $1 WHERE id = $2', [accountId, req.projectId]);
-    if (old.id) {
-      await client.query(
-        'DELETE FROM mail_accounts m WHERE m.id = $1 AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.mail_account_id = m.id)', [old.id]);
-    }
-    const { rows: now } = await client.query('SELECT email FROM mail_accounts WHERE id = $1', [accountId]);
-    await logActivity({ userId: req.user.id, projectId: req.projectId, action: accountId ? 'mail_connected' : 'mail_disconnected',
-      details: { email: now[0]?.email ?? old.email } }, client);
-  });
+async function addToProject(client, req, account) {
+  const { rowCount } = await client.query(
+    'INSERT INTO project_mail_accounts (project_id, mail_account_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [req.projectId, account.id]);
+  if (rowCount) await logActivity({ userId: req.user.id, projectId: req.projectId, action: 'mail_connected', details: { email: account.email } }, client);
 }
 
-mailRouter.delete('/mail', async (req, res) => {
-  if (await connected(req.projectId)) await useAccount(req, null);
+// A password that no project uses any more is deleted.
+export const deleteUnusedAccounts = (client) => client.query(
+  'DELETE FROM mail_accounts m WHERE NOT EXISTS (SELECT 1 FROM project_mail_accounts p WHERE p.mail_account_id = m.id)');
+
+mailRouter.delete('/mail/accounts/:accountId', async (req, res) => {
+  const accountId = parseId(req.params.accountId);
+  await transaction(async (client) => {
+    const { rows } = await client.query(
+      `DELETE FROM project_mail_accounts p USING mail_accounts m
+       WHERE m.id = p.mail_account_id AND p.project_id = $1 AND p.mail_account_id = $2 RETURNING m.email`, [req.projectId, accountId]);
+    if (!rows[0]) return; // somebody else just did it
+    await deleteUnusedAccounts(client);
+    await logActivity({ userId: req.user.id, projectId: req.projectId, action: 'mail_disconnected', details: { email: rows[0].email } }, client);
+  });
   res.json(await mailState(req));
 });
 
 // ---------- The mailbox ----------
 
 const box = z.enum(['inbox', 'all']).default('inbox');
+const accountId = z.coerce.number().int().positive().optional();
 
 mailRouter.get('/mail/messages', async (req, res) => {
   const q = z.object({
-    box, q: z.string().trim().max(200).default(''), offset: z.coerce.number().int().min(0).max(1_000_000).default(0),
+    box, account_id: accountId, q: z.string().trim().max(200).default(''), offset: z.coerce.number().int().min(0).max(1_000_000).default(0),
   }).parse(req.query);
-  const account = await openAccount(req.projectId);
-  const result = await listMessages(account, { ...q, q: q.q.replace(/[\r\n]/g, ' ') });
+  const account = await openAccount(req.projectId, q.account_id);
+  const result = await listMessages(account, { box: q.box, offset: q.offset, q: q.q.replace(/[\r\n]/g, ' ') });
   // Which of them are already letters of this project?
   const { rows } = await query('SELECT id, mail_message_id FROM incoming WHERE project_id = $1 AND mail_message_id = ANY ($2)',
     [req.projectId, result.messages.map((m) => m.message_id).filter(Boolean)]);
@@ -147,7 +160,7 @@ mailRouter.get('/mail/messages', async (req, res) => {
   res.json({ ...result, email: account.email, messages: result.messages.map(({ message_id: id, ...m }) => ({ ...m, incoming_id: known.get(id) ?? null })) });
 });
 
-const messageQuery = z.object({ box, uid_validity: z.string().regex(/^\d{1,20}$/).optional() });
+const messageQuery = z.object({ box, account_id: accountId, uid_validity: z.string().regex(/^\d{1,20}$/).optional() });
 const parseUid = (value) => {
   const uid = parseId(value);
   if (uid < 1 || uid > 4294967295) throw notFound();
@@ -155,8 +168,8 @@ const parseUid = (value) => {
 };
 
 mailRouter.get('/mail/messages/:uid', async (req, res) => {
-  const { box: from, uid_validity: uidValidity } = messageQuery.parse(req.query);
-  const message = await readMessage(await openAccount(req.projectId), { box: from, uid: parseUid(req.params.uid), uidValidity });
+  const { box: from, account_id: chosen, uid_validity: uidValidity } = messageQuery.parse(req.query);
+  const message = await readMessage(await openAccount(req.projectId, chosen), { box: from, uid: parseUid(req.params.uid), uidValidity });
   const [{ rows }, { rows: parties }] = await Promise.all([
     query('SELECT id FROM incoming WHERE project_id = $1 AND mail_message_id = $2', [req.projectId, message.message_id]),
     query('SELECT type, email FROM parties WHERE project_id = $1', [req.projectId]),
@@ -173,7 +186,7 @@ mailRouter.post('/mail/messages/:uid/import', async (req, res) => {
     parts: z.array(z.string().regex(/^[\d.]{1,40}$/)).max(50),
     from_party: z.enum(['authority', 'contractor', 'other']).nullish(), // chosen by the user; else found from the address
   }).parse(req.body);
-  const account = await openAccount(req.projectId);
+  const account = await openAccount(req.projectId, body.account_id);
   const chosen = new Set(body.parts);
   const mail = await readMessage(account, { box: body.box, uid: parseUid(req.params.uid), uidValidity: body.uid_validity },
     (f) => chosen.has(f.part) && f.readable && !f.too_big);
@@ -203,15 +216,15 @@ mailRouter.post('/mail/messages/:uid/import', async (req, res) => {
     return transaction(async (client) => {
       const { rows } = await client.query(
         `INSERT INTO incoming (project_id, from_party, sender_name, subject, body, reference_no, letter_date, received_date,
-                               agreement_type, created_by, mail_message_id, mail_from, mail_cc)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                               agreement_type, created_by, mail_message_id, mail_from, mail_cc, mail_account_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          ON CONFLICT (project_id, mail_message_id) WHERE mail_message_id IS NOT NULL DO NOTHING RETURNING id`,
         [req.projectId, party, mail.from && (mail.from.name || mail.from.address).slice(0, 300), mail.subject.slice(0, 1000) || null,
           mail.text.slice(0, 100000) || null, facts.reference_no ?? null,
           // An email without files is the letter itself, so its own day is the letter date.
           facts.letter_date ?? (mail.files.some((f) => !f.inline) ? null : day), day,
           party && { authority: 'client_ae', contractor: 'client_contractor' }[party], req.user.id,
-          mail.message_id, mail.reply_to, mail.others],
+          mail.message_id, mail.reply_to, mail.others, account.id],
       );
       if (!rows[0]) return null;
       for (const f of files) {
@@ -286,7 +299,7 @@ mailRouter.get('/letters/:letterId/email', async (req, res) => {
   await query(
     `UPDATE letter_emails SET status = 'unknown', finished_at = now(), error = 'Sending was interrupted. Look in the Sent folder of Gmail before you send it again.'
      WHERE letter_id = $1 AND status = 'sending' AND created_at < now() - interval '5 minutes'`, [letter.id]);
-  const [account, incoming, { rows: parties }, { rows: files }, { rows: emails }] = await Promise.all([
+  const [accounts, incoming, { rows: parties }, { rows: files }, { rows: emails }] = await Promise.all([
     connected(req.projectId),
     letter.incoming_id ? getIncoming(req.projectId, letter.incoming_id) : null,
     query('SELECT type, name, email FROM parties WHERE project_id = $1', [req.projectId]),
@@ -297,9 +310,12 @@ mailRouter.get('/letters/:letterId/email', async (req, res) => {
   ]);
   const to = incoming?.mail_from ? [incoming.mail_from] : emailsIn(parties.find((p) => p.type === letter.to_party)?.email);
   const firm = parties.find((p) => p.type === 'ae_firm')?.name;
+  const ours = accounts.map((a) => a.email);
   const suggested = {
+    // A reply goes out from the mailbox the letter came to.
+    account_id: (accounts.find((a) => a.id === incoming?.mail_account_id) ?? accounts[0])?.id ?? null,
     to,
-    cc_choices: (incoming?.mail_cc ?? []).filter((a) => !to.includes(a)),
+    cc_choices: (incoming?.mail_cc ?? []).filter((a) => !to.includes(a) && !ours.includes(a)),
     subject: incoming?.mail_message_id && incoming.subject
       ? incoming.subject.replace(/^(\s*re\s*:\s*)*/i, 'Re: ')
       : `Letter No. ${letter.letter_no ?? ''}: ${letter.subject ?? ''}`,
@@ -309,12 +325,13 @@ mailRouter.get('/letters/:letterId/email', async (req, res) => {
       ['Yours faithfully,', letter.signatory_name, letter.signatory_designation, firm && `For ${firm}`].filter(Boolean).join('\n'),
     ].join('\n\n'),
   };
-  res.json({ account: account && { id: account.id, email: account.email }, suggested, files, emails });
+  res.json({ accounts: accounts.map(({ id, email }) => ({ id, email })), suggested, files, emails });
 });
 
 const address = z.string().trim().toLowerCase().max(200).email('Check this email address');
 const sendSchema = z.object({
   request_id: z.uuid(),
+  account_id: z.number().int().positive(),
   to: z.array(address).min(1, 'Enter who gets the letter').max(20),
   cc: z.array(address).max(20).default([]),
   subject: z.string().trim().min(1, 'Enter a subject').max(500).transform((v) => v.replace(/[\r\n]+/g, ' ')),
@@ -328,7 +345,7 @@ mailRouter.post('/letters/:letterId/email', async (req, res) => {
   const letter = await getLetter(req.projectId, parseId(req.params.letterId));
   if (letter.status !== 'issued') throw badRequest('Only an issued letter can be sent');
   if (!body.attach_word && !body.file_ids.length) throw badRequest('Attach the letter: the signed PDF or the Word file');
-  const account = await openAccount(req.projectId);
+  const account = await openAccount(req.projectId, body.account_id);
 
   const { rows: files } = await query('SELECT * FROM letter_files WHERE letter_id = $1 AND id = ANY ($2) ORDER BY id', [letter.id, body.file_ids]);
   if (files.length !== new Set(body.file_ids).size) throw notFound('File not found');

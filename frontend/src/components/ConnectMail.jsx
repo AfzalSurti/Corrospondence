@@ -1,12 +1,13 @@
-// Connects a Gmail account to a project: choose one used before, or enter an address and its app password.
+// Connects a Gmail account: choose one used before, or enter an address and its app password.
+// state: { ready, accounts, choices }. connect(body) does the work and throws when it does not succeed.
 import { useState } from 'react';
-import { api } from '../api.js';
 import { ErrorMessage } from './ErrorMessage.jsx';
 import { Icon, useDialogs } from './ui.jsx';
 
-export function ConnectMail({ projectId, state, onDone, onCancel }) {
+export function ConnectMail({ state, connect: save, onCancel }) {
   const { toast } = useDialogs();
-  const others = state.choices.filter((c) => c.id !== state.account?.id);
+  const used = state.accounts.map((a) => a.email);
+  const others = state.choices.filter((c) => !used.includes(c.email));
   const [choice, setChoice] = useState(others.length ? String(others[0].id) : 'new');
   const [form, setForm] = useState({ email: '', app_password: '' });
   const [show, setShow] = useState(false);
@@ -19,9 +20,10 @@ export function ConnectMail({ projectId, state, onDone, onCancel }) {
     setBusy(true);
     setError(null);
     try {
-      const next = await api(`/projects/${projectId}/mail`, { method: 'PUT', body: isNew ? form : { account_id: Number(choice) } });
-      toast(next.can_send === false ? 'Connected for reading. Sending does not work from this server yet.' : `${next.account.email} is connected`);
-      onDone(next);
+      const known = others.find((c) => String(c.id) === choice);
+      const email = known?.email ?? form.email.trim().toLowerCase();
+      const result = await save(known ? { account_id: known.id } : form, email);
+      toast(result?.can_send === false ? `${email} is added for reading. Sending does not work from this server yet.` : `${email} is added`);
     } catch (err) {
       setError(err);
       setBusy(false);
@@ -58,7 +60,7 @@ export function ConnectMail({ projectId, state, onDone, onCancel }) {
         <ErrorMessage error={error} />
         <p className="hint">Everyone who can open this project, and the admin, can then read this mailbox here and send letters from it. Use a project mailbox, not a private one.</p>
         <div className="actions">
-          <button type="submit" disabled={busy}><Icon name="mail" />{busy ? 'Checking with Gmail…' : 'Connect'}</button>
+          <button type="submit" disabled={busy}><Icon name="mail" />{busy ? 'Checking with Gmail…' : 'Add account'}</button>
           {onCancel && <button type="button" className="secondary" onClick={onCancel}>Cancel</button>}
         </div>
       </form>
@@ -78,3 +80,23 @@ export function ConnectMail({ projectId, state, onDone, onCancel }) {
     </div>
   );
 }
+
+// The accounts of a project, each with a remove button.
+export function MailAccounts({ accounts, onRemove }) {
+  return (
+    <ul className="people">
+      {accounts.map((a) => (
+        <li key={a.email}>
+          <span className="mail-account"><Icon name="mail" size={18} />{a.email}</span>
+          <button type="button" className="icon-button" aria-label={`Remove ${a.email}`} title="Remove" onClick={() => onRemove(a)}><Icon name="close" size={18} /></button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+export const removeQuestion = (email) => ({
+  title: `Remove ${email}?`,
+  text: 'Letters already brought in stay. The app password is deleted here when no other project uses this account.',
+  action: 'Remove', danger: true,
+});
