@@ -9,6 +9,7 @@ PostgreSQL wakes the lanes the moment a job is added (NOTIFY); they also look ev
 
 Job types:
   read_document    PDF -> page text (OCR where needed) -> clauses -> suggested changes
+                   (other documents: only the text; also Word, Excel and pictures)
   split_clauses    clauses and suggested changes again from the stored page text
   read_attachment  text of a PDF attached to an incoming letter
   draft_letter     AI draft of a reply letter (see drafting.py)
@@ -80,6 +81,19 @@ def load_env_file(path: Path) -> None:
         if line and not line.startswith("#") and "=" in line:
             key, value = line.split("=", 1)
             os.environ.setdefault(key.strip(), value.strip())
+
+
+def text_parts(text: str, size: int = 3000) -> list[str]:
+    """Word and Excel files have no pages: their text is cut at line ends into parts of about one page."""
+    parts, current = [], ""
+    for line in text.splitlines(keepends=True):
+        while len(line) > size:  # one endless line
+            line, rest = line[:size], line[size:]
+            parts, current, line = [*parts, current, line], "", rest
+        if len(current) + len(line) > size:
+            parts, current = [*parts, current], ""
+        current += line
+    return [p.strip() for p in [*parts, current] if p.strip()]
 
 
 class ReadError(Exception):
@@ -270,12 +284,24 @@ class Worker:
 
     def read_document(self, conn, job: dict) -> str:
         document_id = int(job["payload"]["document_id"])
-        doc = conn.execute("SELECT * FROM documents WHERE id = %s", (document_id,)).fetchone()
+        doc = conn.execute("SELECT d.*, a.type FROM documents d JOIN agreements a ON a.id = d.agreement_id WHERE d.id = %s",
+                           (document_id,)).fetchone()
         if doc is None:
             return "Document was deleted before it was read"
         path = self.safe_path(doc["storage_path"])
         conn.execute("UPDATE documents SET status = 'reading', error = NULL WHERE id = %s", (document_id,))
         progress = lambda pct, msg: self.set_progress(conn, job["id"], pct, msg)  # noqa: E731
+
+        if path.suffix != ".pdf":
+            progress(10, "Reading the file")
+            picture = path.suffix in (".png", ".jpg")
+            parts = text_parts(self.read_office_or_picture(path).replace("\x00", ""))
+            with conn.transaction():
+                conn.execute("DELETE FROM pages WHERE document_id = %s", (document_id,))
+                for number, text in enumerate(parts, 1):
+                    self.save_page(conn, document_id, number, text, "ocr" if picture else "office", None)
+                conn.execute("UPDATE documents SET status = 'ready', error = NULL WHERE id = %s", (document_id,))
+            return f"{sum(map(len, parts))} characters read"
 
         progress(2, "Opening PDF")
         pdf = open_pdf(path)
@@ -297,14 +323,13 @@ class Worker:
             # Pass 1: the real text of every page (fast), to find repeated lines and stamps.
             progress(4, f"{page_count} pages found. Looking at the text")
             raw = reading.page_texts(pdf, page_count) if len(done) < page_count else []
-            repeated = reading.find_repeated_lines(raw)
+            texts, scanned, repeated = reading.split_text(raw, keep_lines=doc["type"] == "other")
 
             # Pass 2: save the pages that have real text.
-            for i in range(len(raw)):
+            for i, text in enumerate(texts):
                 if i + 1 in done:
                     continue
-                text = reading.clean_page_text(raw[i], repeated)
-                if reading.needs_ocr(text):
+                if scanned[i]:
                     if can_ocr:
                         to_ocr.append(i)
                         continue
@@ -320,14 +345,17 @@ class Worker:
         finally:
             close_pdf(pdf)
 
-        progress(87, "Finding clauses")
-        clause_count, change_count = self.make_clauses(conn, job, doc)
+        clause_count = change_count = 0
+        if doc["type"] != "other":  # only an agreement has clauses that bind
+            progress(87, "Finding clauses")
+            clause_count, change_count = self.make_clauses(conn, job, doc)
         conn.execute("UPDATE documents SET status = 'ready', error = NULL WHERE id = %s", (document_id,))
         ocr_total = conn.execute(
             "SELECT count(*) AS n FROM pages WHERE document_id = %s AND method = 'ocr'", (document_id,)
         ).fetchone()["n"]
-        message = (f"{page_count} pages read ({ocr_total} with OCR), {clause_count} clauses, "
-                   f"{change_count} suggested changes")
+        message = f"{page_count} pages read ({ocr_total} with OCR)"
+        if doc["type"] != "other":
+            message += f", {clause_count} clauses, {change_count} suggested changes"
         if skipped_ocr:
             message += f". {skipped_ocr} scanned pages could not be read: OCR is not installed"
         return message
@@ -338,12 +366,12 @@ class Worker:
         conn.execute(
             """INSERT INTO pages (document_id, page_no, text, method, ocr_confidence)
                SELECT %(doc)s, page_no, text, method, ocr_confidence FROM pages WHERE document_id = (
-                 SELECT d.id FROM documents d
-                  WHERE d.sha256 = %(sha)s AND d.id <> %(doc)s AND d.status = 'ready'
+                 SELECT d.id FROM documents d JOIN agreements a ON a.id = d.agreement_id
+                  WHERE d.sha256 = %(sha)s AND (a.type = 'other') = %(other)s AND d.id <> %(doc)s AND d.status = 'ready'
                     AND (SELECT count(*) FROM pages p WHERE p.document_id = d.id) = %(pages)s
                   ORDER BY d.id DESC LIMIT 1)
                ON CONFLICT (document_id, page_no) DO NOTHING""",
-            {"doc": doc["id"], "sha": doc["sha256"], "pages": page_count},
+            {"doc": doc["id"], "sha": doc["sha256"], "pages": page_count, "other": doc["type"] == "other"},
         )
 
     def save_page(self, conn, document_id: int, page_no: int, text: str, method: str, confidence) -> None:

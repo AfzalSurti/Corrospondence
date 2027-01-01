@@ -45,7 +45,7 @@ async function getClause(projectId, clauseId) {
 
 async function getDocumentRow(projectId, documentId) {
   const { rows } = await query(
-    `SELECT d.* FROM documents d JOIN agreements a ON a.id = d.agreement_id WHERE d.id = $1 AND a.project_id = $2`,
+    `SELECT d.*, a.type AS agreement_type FROM documents d JOIN agreements a ON a.id = d.agreement_id WHERE d.id = $1 AND a.project_id = $2`,
     [documentId, projectId],
   );
   if (!rows[0]) throw notFound('Document not found');
@@ -85,6 +85,7 @@ clausesRouter.get('/pages/search', async (req, res) => {
 clausesRouter.post('/documents/:documentId/read', async (req, res) => {
   const doc = await getDocumentRow(req.projectId, parseId(req.params.documentId));
   const { only_clauses: onlyClauses = false } = z.object({ only_clauses: z.boolean().optional() }).parse(req.body ?? {});
+  if (onlyClauses && doc.agreement_type === 'other') throw badRequest('Only agreements have clauses');
   const job = await transaction(async (client) => {
     const { rows: busy } = await client.query(
       `SELECT id FROM jobs WHERE status IN ('waiting', 'running') AND type IN ('read_document', 'split_clauses')

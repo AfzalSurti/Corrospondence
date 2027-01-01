@@ -24,7 +24,7 @@ ANY_WORD_QUERY = """(SELECT to_tsquery('simple', string_agg(quote_literal(lexeme
 
 def inside_tags(text) -> str:
     """Text from letters and agreements goes between tags; it must not be able to close them."""
-    return re.sub(r"<\s*/?\s*(incoming_letter|earlier_letters?|instructions|clauses?|pages?|question|letter|p|request|conversation)\b",
+    return re.sub(r"<\s*/?\s*(incoming_letter|earlier_letters?|instructions|clauses?|pages?|question|letter|p|request|conversation|documents?|documents_available)\b",
                   "(", str(text or ""), flags=re.I)
 
 

@@ -181,7 +181,7 @@ export async function getProject(projectId, user) {
     query(
       `SELECT a.type, a.title,
               coalesce(json_agg(json_build_object(
-                'id', d.id, 'file_name', d.file_name, 'volume_no', d.volume_no, 'size_bytes', d.size_bytes,
+                'id', d.id, 'file_name', d.file_name, 'title', d.title, 'description', d.description, 'volume_no', d.volume_no, 'size_bytes', d.size_bytes,
                 'page_count', d.page_count, 'status', d.status, 'created_at', d.created_at, 'error', d.error,
                 'pages_read', (SELECT count(*) FROM pages pg WHERE pg.document_id = d.id),
                 'ocr_pages', (SELECT count(*) FROM pages pg WHERE pg.document_id = d.id AND pg.method = 'ocr'),

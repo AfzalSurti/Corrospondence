@@ -36,24 +36,43 @@ def normalise_line(line: str) -> str:
     return re.sub(r"[\d\s]+", "", line).lower()
 
 
-def find_repeated_lines(page_texts: list[str], min_share: float = 0.3) -> set[str]:
+def split_text(page_texts: list[str], keep_lines: bool) -> tuple[list[str], list[bool], set[str]]:
+    """The text to store for each page, whether the page must go to OCR, and the repeated lines to remove.
+
+    keep_lines is for other documents, such as rate lists: rows that differ only in their numbers look
+    like repeated headers, and leaving them out would lose rates. There every line is stored, and only
+    lines that are exactly the same on many pages are ignored when deciding about OCR."""
+    if keep_lines:
+        stamps = find_repeated_lines(page_texts, form=exact_line)
+        texts = [clean_page_text(text, set()) for text in page_texts]
+        return texts, [needs_ocr(clean_page_text(text, stamps, exact_line)) for text in page_texts], set()
+    repeated = find_repeated_lines(page_texts)
+    texts = [clean_page_text(text, repeated) for text in page_texts]
+    return texts, [needs_ocr(text) for text in texts], repeated
+
+
+def exact_line(line: str) -> str:
+    return re.sub(r"\s+", "", line).lower()
+
+
+def find_repeated_lines(page_texts: list[str], min_share: float = 0.3, form=normalise_line) -> set[str]:
     """Lines (in normalised form) that appear on many pages: headers, footers, stamps."""
     if len(page_texts) < 5:
         return set()
     counts: Counter[str] = Counter()
     for text in page_texts:
-        counts.update({normalise_line(l) for l in text.splitlines() if len(normalise_line(l)) >= 4})
+        counts.update({form(l) for l in text.splitlines() if len(form(l)) >= 4})
     limit = max(3, int(len(page_texts) * min_share))
     return {line for line, n in counts.items() if n >= limit}
 
 
-def clean_page_text(text: str, repeated: set[str]) -> str:
+def clean_page_text(text: str, repeated: set[str], form=normalise_line) -> str:
     """Removes signature text and repeated header/footer lines; tidies spaces."""
     kept = []
     for line in text.replace("\x00", "").splitlines():
         if any(p.search(line) for p in SIGNATURE_PATTERNS):
             continue
-        if normalise_line(line) in repeated:
+        if form(line) in repeated:
             continue
         kept.append(re.sub(r"[ \t\u00a0]+", " ", line).rstrip())
     out = "\n".join(kept)

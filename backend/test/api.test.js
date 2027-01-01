@@ -237,6 +237,39 @@ describe('agreement upload', () => {
     assert.equal(jobs[0].payload.document_id, doc.id);
   });
 
+  test('another document: name and description are needed, and Word files are accepted', async () => {
+    const url = `/api/projects/${projectId}`;
+    const docx = Buffer.concat([Buffer.from('PK\x03\x04'), Buffer.alloc(3000, 66)]);
+    const about = { title: ' Rate list ', description: 'Rates for extra work' };
+    const begin = (body) => alice.post(`${url}/uploads`).set(H).send({ agreement_type: 'other', file_name: 'rates.docx', size_bytes: docx.length, file_key: '1', ...about, ...body });
+    for (const bad of [{ title: ' ' }, { description: null }, { title: undefined }, { file_name: 'x.exe' }]) assert.equal((await begin(bad)).status, 400, JSON.stringify(bad));
+    await begin({ title: 'First name' });
+    const id = (await begin()).body.upload_id; // the same file again: continues, with the newer name
+    await alice.put(`${url}/uploads/${id}?offset=0`).set(H).set('Content-Type', 'application/octet-stream').send(docx).expect(200);
+    const { document } = (await alice.post(`${url}/uploads/${id}/complete`).set(H).send({ volume_no: 3 }).expect(201)).body;
+    assert.deepEqual([document.title, document.description, document.volume_no], ['Rate list', about.description, null]);
+
+    const file = await alice.get(`${url}/documents/${document.id}/file`).expect(200);
+    assert.match(file.headers['content-type'], /wordprocessingml/);
+    assert.match(file.headers['content-disposition'], /^attachment/);
+    await alice.patch(`${url}/documents/${document.id}`).set(H).send({ title: 'Rates', description: '' }).expect(400);
+    await alice.patch(`${url}/documents/${document.id}`).set(H).send({ title: 'Rates', description: 'New' }).expect(200);
+    const project = (await alice.get(url)).body;
+    const stored = project.agreements.find((a) => a.type === 'other').documents;
+    assert.deepEqual(stored.map((d) => [d.title, d.description, d.file_name]), [['Rates', 'New', 'rates.docx']]);
+    await alice.post(`${url}/documents/${document.id}/read`).set(H).send({ only_clauses: true }).expect(400);
+    await bob.get(`${url}/documents/${document.id}/file`).expect(404);
+
+    // A program with the name of a Word file is refused, and so is Word as an agreement.
+    const fake = await alice.post(`${url}/uploads`).set(H).send({ agreement_type: 'other', file_name: 'a.docx', size_bytes: 4, ...about });
+    await alice.put(`${url}/uploads/${fake.body.upload_id}?offset=0`).set(H).set('Content-Type', 'application/octet-stream').send(Buffer.from('MZ12')).expect(200);
+    await alice.post(`${url}/uploads/${fake.body.upload_id}/complete`).set(H).expect(400);
+    await alice.post(`${url}/uploads`).set(H).send({ agreement_type: 'client_ae', file_name: 'a.docx', size_bytes: 4 }).expect(400);
+
+    await alice.delete(`${url}/documents/${document.id}`).set(H).expect(200);
+    assert.deepEqual((await alice.get(url)).body.agreements.find((a) => a.type === 'other').documents, []);
+  });
+
   test('the same file twice in one agreement is refused', async () => {
     const res = await (await upload(alice, pdf, 'copy.pdf')).complete();
     assert.equal(res.status, 409);

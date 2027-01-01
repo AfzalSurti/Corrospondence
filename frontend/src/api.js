@@ -109,6 +109,8 @@ export function formatDate(value) {
 }
 
 // Link that opens a stored agreement PDF at a page (browsers' PDF viewers understand #page=).
+export const OTHER_DOCUMENTS = 'Other documents';
+
 export function pdfPageLink(projectId, documentId, page) {
   return `/api/projects/${projectId}/documents/${documentId}/file${page ? `#page=${page}` : ''}`;
 }

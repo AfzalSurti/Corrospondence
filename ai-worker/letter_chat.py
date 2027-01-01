@@ -19,13 +19,16 @@ from psycopg.types.json import Jsonb
 from ai import AiClient, AiError
 from drafting import (
     attachments_block, check_paragraphs, clause_block, clause_numbers_in, earlier_block, incoming_text, normalise_for_match,
+    save_clause_rows,
 )
 from finding import find_clauses, find_earlier_letters, inside_tags
-from questions import TERMS_SYSTEM, check_answer
+from other_documents import (
+    CHOOSE, USE, chosen_documents, document_block, documents_list, find_document_pages, project_documents, readable,
+)
+from questions import NO_PROOF, TERMS_SYSTEM, check_answer
 
 MAX_SOURCES = 16
 MAX_HISTORY = 6
-NO_PROOF = "No quote in this answer could be found in the agreement. Do not rely on it."
 
 COMMON = """You help an Authority's Engineer (AE) on an Indian highway project with a formal reply letter that is being
 prepared. <letter> is the letter, one numbered <p> for each paragraph. <incoming_letter> is the letter it replies to.
@@ -128,12 +131,19 @@ def new_figures(changes: list[dict], known_text: str) -> list[str]:
 def keep_clause_rows(rows: list[dict], body: str) -> list[dict]:
     """The clauses of the version before that the changed letter still uses."""
     text, numbers = normalise_for_match(body), clause_numbers_in(body)
-    return [r for r in rows if (normalise_for_match(r["quoted_text"]) in text if r["quoted_text"] else r["clause_no"] in numbers)]
+
+    def used(row: dict) -> bool:
+        if row["quoted_text"]:
+            return normalise_for_match(row["quoted_text"]) in text
+        if row.get("document_title"):
+            return normalise_for_match(row["document_title"]) in text
+        return row["clause_no"] in numbers
+    return [r for r in rows if used(r)]
 
 
 def still_open(warning: str, body: str) -> bool:
     """A warning about a quote is over when the change took the quote out."""
-    m = re.match(r'Quote not found word for word in [^:]*: "(.*)"$', warning, re.S)
+    m = re.match(r'Quote not found word for word in .*?: "(.*)"$', warning, re.S)
     return not m or normalise_for_match(m.group(1)) in normalise_for_match(body)
 
 
@@ -158,7 +168,7 @@ def letter_message(conn, ai: AiClient, job: dict, progress) -> str:
 
     # The clauses behind the letter. An edit by hand keeps no list, so the newest list is used.
     clause_rows = conn.execute(
-        """SELECT clause_id, clause_no, quoted_text, quote_matches, problem FROM letter_clauses
+        """SELECT clause_id, clause_no, quoted_text, quote_matches, problem, document_id, document_title, page_no FROM letter_clauses
             WHERE letter_version_id = (SELECT max(v.id) FROM letter_versions v JOIN letter_clauses c ON c.letter_version_id = v.id
                                         WHERE v.letter_id = %s) ORDER BY id""", (letter["id"],)).fetchall()
     incoming, attachments = None, ""
@@ -166,14 +176,16 @@ def letter_message(conn, ai: AiClient, job: dict, progress) -> str:
         incoming = conn.execute("SELECT * FROM incoming WHERE id = %s", (letter["incoming_id"],)).fetchone()
         attachments, _ = attachments_block(conn.execute(
             "SELECT file_name, text FROM attachments WHERE incoming_id = %s ORDER BY id", (letter["incoming_id"],)).fetchall())
-    agreements = conn.execute("SELECT id, type FROM agreements WHERE project_id = %s ORDER BY (type = %s) DESC, id",
+    agreements = conn.execute("SELECT id, type FROM agreements WHERE project_id = %s AND type <> 'other' ORDER BY (type = %s) DESC, id",
                               (letter["project_id"], letter["agreement_type"] or "client_contractor")).fetchall()
     history = conn.execute(
         """SELECT kind, message, answer FROM letter_messages WHERE letter_id = %s AND id < %s AND status = 'done'
             ORDER BY id DESC LIMIT %s""", (letter["id"], message["id"], MAX_HISTORY)).fetchall()[::-1]
 
     progress(15, "Choosing the search words")
-    words = ai.chat_json(TERMS_SYSTEM, f"<question>\n{inside_tags(request)}\n</question>", job=job, user_id=user_id,
+    documents = readable(project_documents(conn, letter["project_id"]))
+    words = ai.chat_json(TERMS_SYSTEM + (CHOOSE if documents else ""),
+                         f"<question>\n{inside_tags(request)}\n</question>{documents_list(documents)}", job=job, user_id=user_id,
                          max_tokens=300, temperature=0)
     terms = [str(t)[:80] for t in words.get("search_terms") or [] if str(t).strip()][:6]
     wanted = clause_numbers_in(request) + [str(n) for n in words.get("clause_numbers") or []
@@ -189,6 +201,13 @@ def letter_message(conn, ai: AiClient, job: dict, progress) -> str:
                 clauses.append(c)
     by_ref = {f"C{i}": c for i, c in enumerate(clauses, 1)}
     topic = " ".join([str((incoming or {}).get("subject") or letter["subject"] or ""), request])
+    behind_letter = {r["document_id"] for r in clause_rows if r["document_id"]}
+    chosen = chosen_documents(words, documents, request)
+    chosen += [d for d in documents if d["id"] in behind_letter and d not in chosen]
+    pages = find_document_pages(conn, documents, chosen, " ".join([topic, *terms]))
+    pages_by_ref = {f"P{i}": p for i, p in enumerate(pages, 1)}
+    sources = {**by_ref, **pages_by_ref}
+    use = USE if pages else ""
     earlier = {f"L{i}": row for i, row in enumerate(find_earlier_letters(conn, letter, incoming, topic), 1)}
 
     paragraphs = split_paragraphs(version["body"])
@@ -196,6 +215,7 @@ def letter_message(conn, ai: AiClient, job: dict, progress) -> str:
         "<letter>\n" + f"Subject: {inside_tags(letter['subject'])}\n"
         + "\n".join(f'<p n="{i}">{inside_tags(p)}</p>' for i, p in enumerate(paragraphs, 1)) + "\n</letter>\n"
         f"<clauses>\n{clause_block(by_ref)}\n</clauses>\n"
+        f"{document_block(pages_by_ref)}"
         f"<earlier_letters>\n{earlier_block(earlier)}\n</earlier_letters>\n"
         f"<incoming_letter>\n{incoming_text(incoming, attachments, letter)}\n</incoming_letter>\n"
         "<conversation>\n" + "\n".join(
@@ -205,9 +225,9 @@ def letter_message(conn, ai: AiClient, job: dict, progress) -> str:
 
     if not change:
         progress(55, "Writing the answer")
-        reply = ai.chat_json(ASK_SYSTEM, context, job=job, user_id=user_id, max_tokens=1200, temperature=0)
+        reply = ai.chat_json(ASK_SYSTEM + use, context, job=job, user_id=user_id, max_tokens=1200, temperature=0)
         quotes = reply.get("quotes") if isinstance(reply.get("quotes"), list) else []
-        _, text, used, warnings = check_answer({"found": True, "answer": reply.get("answer"), "quotes": quotes}, by_ref)
+        _, text, used, warnings = check_answer({"found": True, "answer": reply.get("answer"), "quotes": quotes}, sources)
         if not quotes:  # a question about the letter itself needs no proof from the agreement
             warnings = [w for w in warnings if w != NO_PROOF]
         conn.execute("UPDATE letter_messages SET status = 'done', answer = %s, sources = %s, warnings = %s WHERE id = %s",
@@ -215,12 +235,12 @@ def letter_message(conn, ai: AiClient, job: dict, progress) -> str:
         return "Answered"
 
     progress(55, "Changing the letter")
-    reply = ai.chat_json(CHANGE_SYSTEM, context, job=job, user_id=user_id, max_tokens=5000)
+    reply = ai.chat_json(CHANGE_SYSTEM + use, context, job=job, user_id=user_id, max_tokens=5000)
     progress(85, "Checking quotes and clause numbers")
     result, changes, edited, warnings = apply_edits(paragraphs, reply.get("edits"))
     if not result:
         raise AiError("The change would leave the letter empty, so it was not made")
-    _, new_rows, found = check_paragraphs(edited, by_ref)
+    _, new_rows, found = check_paragraphs(edited, sources)
     warnings += found
     warnings += [f"The figure {f} was written by the AI and stands in none of the texts. Check it." for f in new_figures(changes, context)[:10]]
     subject = str(reply.get("subject") or "").strip()[:500]
@@ -237,7 +257,8 @@ def letter_message(conn, ai: AiClient, job: dict, progress) -> str:
 
     body = "\n\n".join(result)
     rows = keep_clause_rows(clause_rows, body)
-    rows += [r for r in new_rows if not any((k["clause_id"], k["quoted_text"]) == (r["clause_id"], r["quoted_text"]) for k in rows)]
+    what = ("clause_id", "document_id", "page_no", "quoted_text")
+    rows += [r for r in new_rows if not any(all(k[c] == r[c] for c in what) for k in rows)]
     with conn.transaction():
         now = conn.execute("SELECT status, warnings FROM letters WHERE id = %s FOR UPDATE", (letter["id"],)).fetchone()
         latest = conn.execute("SELECT max(version_no) AS n FROM letter_versions WHERE letter_id = %s", (letter["id"],)).fetchone()["n"]
@@ -248,11 +269,7 @@ def letter_message(conn, ai: AiClient, job: dict, progress) -> str:
         new = conn.execute(
             """INSERT INTO letter_versions (letter_id, version_no, body, created_by, made_by_ai)
                VALUES (%s, %s, %s, %s, true) RETURNING id, version_no""", (letter["id"], latest + 1, body, user_id)).fetchone()
-        for r in rows:
-            conn.execute(
-                """INSERT INTO letter_clauses (letter_version_id, clause_id, clause_no, quoted_text, quote_matches, problem)
-                   VALUES (%s, %s, %s, %s, %s, %s)""",
-                (new["id"], r["clause_id"], r["clause_no"], r["quoted_text"], r["quote_matches"], r["problem"]))
+        save_clause_rows(conn, new["id"], rows)
         open_points = list(dict.fromkeys([*(w for w in now["warnings"] if still_open(w, body)), *warnings]))
         conn.execute("UPDATE letters SET subject = %s, warnings = %s, updated_at = now() WHERE id = %s",
                      (subject, Jsonb(open_points), letter["id"]))

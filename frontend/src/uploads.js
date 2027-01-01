@@ -1,4 +1,4 @@
-// Agreement uploads. They belong to the whole website, not to one screen, so they carry on
+// Uploads of agreement files and other documents. They belong to the whole website, not to one screen, so they carry on
 // while the user moves around. Several files can wait in line; each is sent in small parts,
 // a few parts at the same time.
 //
@@ -11,7 +11,7 @@ import { ApiError, api } from './api.js';
 const PARTS_AT_ONCE = 3; // browsers allow 6 connections to a site; the rest is for the screens
 const MAX_WAIT_MS = 30000;
 
-let items = []; // { id, userId, projectId, projectName, type, volume, name, size, file, status, sent, message, startedAt, sentBefore }
+let items = []; // { id, userId, projectId, projectName, type, volume, title, description, name, size, file, status, sent, message, startedAt, sentBefore }
 let running = false;
 let userId = null;
 const listeners = new Set();
@@ -52,10 +52,11 @@ export function volumeFromName(name) {
   return roman < 0 ? null : roman + 1;
 }
 
-export async function addUpload({ projectId, projectName, type, file }) {
+// type: an agreement type, or 'other' with a title and a description.
+export async function addUpload({ projectId, projectName, type, file, title = null, description = null }) {
   if (items.some((i) => i.projectId === projectId && i.type === type && i.name === file.name && i.size === file.size)) return;
   const item = {
-    id: crypto.randomUUID(), userId, projectId, projectName, type, volume: volumeFromName(file.name),
+    id: crypto.randomUUID(), userId, projectId, projectName, type, title, description, volume: type === 'other' ? null : volumeFromName(file.name),
     name: file.name, size: file.size, file,
   };
   if (!(await claim(item.id))) return;
@@ -138,7 +139,7 @@ async function send(item, signal) {
     // The server answers with the unfinished upload of this same file, if there is one.
     const state = await persist(id, signal, () => api(base, {
       method: 'POST',
-      body: { agreement_type: item.type, volume_no: item.volume, file_name: item.name, size_bytes: item.size, file_key: String(file.lastModified) },
+      body: { agreement_type: item.type, title: item.title, description: item.description, volume_no: item.volume, file_name: item.name, size_bytes: item.size, file_key: String(file.lastModified) },
     }));
     const size = state.chunk_bytes;
     const partLength = (n) => Math.min(size, item.size - n * size);
@@ -278,8 +279,8 @@ async function store(mode, action) {
     return undefined;
   }
 }
-const keep = ({ id, userId: owner, projectId, projectName, type, volume, name, size, file }) =>
-  store('readwrite', (s) => s.put({ id, userId: owner, projectId, projectName, type, volume, name, size, file }));
+const keep = ({ id, userId: owner, projectId, projectName, type, volume, title, description, name, size, file }) =>
+  store('readwrite', (s) => s.put({ id, userId: owner, projectId, projectName, type, volume, title, description, name, size, file }));
 const forget = (id) => store('readwrite', (s) => s.delete(id));
 const savedItems = async () => (await store('readonly', (s) => s.getAll())) ?? [];
 

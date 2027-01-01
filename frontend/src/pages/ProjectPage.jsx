@@ -4,9 +4,11 @@ import { Link, useNavigate, useParams } from 'react-router';
 import { AGREEMENT_TYPES, api, formatBytes, formatDate, formatDateTime, projectName } from '../api.js';
 import { useAuth } from '../App.jsx';
 import { ErrorMessage } from '../components/ErrorMessage.jsx';
+import { OtherDocuments } from '../components/OtherDocuments.jsx';
+import { Uploading } from '../components/Uploading.jsx';
 import { Icon, Loading, Menu, PageHead, Progress, useDialogs } from '../components/ui.jsx';
 import { useProject, usePoll } from '../hooks.js';
-import { addUpload, cancelUpload, onUploaded, retryUpload, setUploadVolume, uploadText, useUploads } from '../uploads.js';
+import { addUpload, onUploaded, useUploads } from '../uploads.js';
 
 const READING_JOBS = ['read_document', 'split_clauses'];
 const isActive = (job) => ['waiting', 'running'].includes(job?.status);
@@ -82,6 +84,8 @@ export function ProjectPage() {
             <AgreementSection key={type} projectId={p.id} projectName={projectName(p)} type={type} title={title} jobs={jobs} onChange={reload}
               documents={p.agreements.find((a) => a.type === type)?.documents ?? []} />
           ))}
+          <OtherDocuments projectId={p.id} projectName={projectName(p)} jobFor={(d) => jobFor(jobs, d)} onChange={reload}
+            documents={p.agreements.find((a) => a.type === 'other')?.documents ?? []} />
         </div>
         <div>
           <section className="card">
@@ -105,7 +109,7 @@ export function ProjectPage() {
 // The order of work, and how far this project has got. The first step not done is highlighted.
 function Steps({ project: p }) {
   const base = `/projects/${p.id}`;
-  const docs = p.agreements.flatMap((a) => a.documents);
+  const docs = p.agreements.filter((a) => a.type !== 'other').flatMap((a) => a.documents);
   const { clauses, pending_changes: pending, incoming, open_letters: open, issued_letters: issued } = p.counts;
   const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
   const steps = [
@@ -209,38 +213,6 @@ function AgreementSection({ projectId, projectName: name, type, title, documents
       )}
       {error && <div style={{ marginTop: 12 }}><ErrorMessage error={error} /></div>}
     </section>
-  );
-}
-
-// A file on its way to the server.
-function Uploading({ item: u }) {
-  const { confirm } = useDialogs();
-  const failed = u.status === 'error';
-  async function cancel() {
-    if (failed || (await confirm({ title: 'Stop this upload?', text: `“${u.name}” is not added to the project.`, action: 'Stop upload', danger: true }))) cancelUpload(u.id);
-  }
-  return (
-    <div className="doc">
-      <Icon name="upload" />
-      <div>
-        <strong>{u.name}</strong>
-        {failed ? (
-          <>
-            <p className="danger-text small">{u.message}</p>
-            <button type="button" className="link" onClick={() => retryUpload(u.id)}>Try again</button>
-          </>
-        ) : <Progress value={u.sent} max={u.size}>{uploadText(u)}</Progress>}
-      </div>
-      <div className="doc-side">
-        {!failed && u.status !== 'checking' && (
-          <label className="inline">Volume
-            <input type="number" min="1" max="99" value={u.volume ?? ''}
-              onChange={(e) => setUploadVolume(u.id, e.target.value ? Math.min(99, Math.max(1, Math.trunc(Number(e.target.value)))) : null)} />
-          </label>
-        )}
-        <button type="button" className="icon-button" aria-label={`Stop uploading ${u.name}`} title={failed ? 'Remove' : 'Stop'} onClick={cancel}><Icon name="close" size={18} /></button>
-      </div>
-    </div>
   );
 }
 

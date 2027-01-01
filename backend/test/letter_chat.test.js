@@ -55,13 +55,16 @@ test('undo brings back the text and the subject as a new version', async () => {
   const [m] = await q('SELECT id FROM letter_messages');
   await q(`INSERT INTO letter_clauses (letter_version_id, clause_no, quoted_text, quote_matches)
     SELECT id, '14.1', 'within 7 days', false FROM letter_versions WHERE letter_id = $1`, [letterId]);
+  await q(`INSERT INTO letter_clauses (letter_version_id, document_title, page_no, quoted_text, quote_matches)
+    SELECT id, 'Rate list', 2, 'Rs. 5', false FROM letter_versions WHERE letter_id = $1`, [letterId]);
   await workerChanges(m.id, 'Short.', 'New subject');
   let l = (await asha.get(url)).body;
   assert.deepEqual([l.version_no, l.body, l.subject], [2, 'Short.', 'New subject']);
   l = (await asha.post(`${url}/versions/1/restore`).send({}).expect(200)).body;
   assert.deepEqual([l.version_no, l.body, l.subject], [3, 'One.\n\nTwo.', 'Old subject']);
-  assert.deepEqual(l.warnings, ['Fill in the date', 'Quote not found word for word in Clause 14.1: "within 7 days"']);
-  assert.equal(l.clauses.length, 1);
+  assert.deepEqual(l.warnings, ['Fill in the date', 'Quote not found word for word in Clause 14.1: "within 7 days"',
+    'Quote not found word for word in Rate list, page 2: "Rs. 5"']);
+  assert.deepEqual(l.clauses.map((c) => [c.clause_no, c.document_title, c.page_from]), [['14.1', null, null], [null, 'Rate list', 2]]);
   await asha.post(`${url}/versions/99/restore`).send({}).expect(404);
   l = (await asha.post(`${url}/versions/2/restore`).send({}).expect(200)).body; // an older version: only the text
   assert.deepEqual([l.version_no, l.body, l.subject], [4, 'Short.', 'Old subject']);

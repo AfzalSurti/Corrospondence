@@ -1,4 +1,6 @@
-// Agreement files: upload in parts, view, delete; and job status.
+// Agreement files and other documents: upload in parts, view, delete; and job status.
+//
+// Other documents (agreement type "other") carry a name and a description, and may also be Word, Excel or pictures.
 //
 // Large PDFs (your agreements are up to 177 MB) are sent in small parts, several at the same time:
 //   1. POST   /uploads                     -> starts an upload, or finds the unfinished one of the same file
@@ -16,6 +18,7 @@ import { query, transaction } from '../db.js';
 import { config } from '../config.js';
 import { HttpError, badRequest, notFound } from '../lib/errors.js';
 import { logActivity } from '../lib/activity.js';
+import { KINDS, kindByContent, kindByName, sendStoredFile } from '../lib/files.js';
 import { parseId } from '../middleware/auth.js';
 
 export const documentsRouter = Router({ mergeParams: true });
@@ -44,8 +47,13 @@ async function getUpload(projectId, uploadId) {
 
 // ---------- 1. Start ----------
 
+const title = z.string().trim().min(1, 'Enter the name of the document').max(200);
+const description = z.string().trim().min(1, 'Describe what the document is about').max(2000);
+
 const startSchema = z.object({
-  agreement_type: z.enum(['client_ae', 'client_contractor']),
+  agreement_type: z.enum(['client_ae', 'client_contractor', 'other']),
+  title: title.nullable().optional(),
+  description: description.nullable().optional(),
   volume_no: z.number().int().min(1).max(99).nullable().optional(),
   file_name: z.string().min(1).max(1000),
   size_bytes: z.number().int().positive(),
@@ -64,7 +72,12 @@ async function removeOldUploads() {
 
 documentsRouter.post('/uploads', async (req, res) => {
   const body = startSchema.parse(req.body);
-  if (!/\.pdf$/i.test(body.file_name)) throw badRequest('Only PDF files can be uploaded');
+  const other = body.agreement_type === 'other';
+  if (other) {
+    title.parse(body.title ?? '');
+    description.parse(body.description ?? '');
+    if (!kindByName(body.file_name)) throw badRequest('This type cannot be read. Use PDF, Word (.docx), Excel (.xlsx), JPG or PNG');
+  } else if (!/\.pdf$/i.test(body.file_name)) throw badRequest('Only PDF files can be uploaded');
   if (body.size_bytes > config.maxUploadBytes) {
     throw badRequest(`File is larger than ${Math.round(config.maxUploadBytes / 1024 / 1024)} MB`);
   }
@@ -72,9 +85,11 @@ documentsRouter.post('/uploads', async (req, res) => {
   const name = cleanFileName(body.file_name);
   if (body.file_key) {
     const { rows } = await query(
-      `SELECT * FROM uploads WHERE project_id = $1 AND created_by = $2 AND agreement_type = $3
-         AND file_name = $4 AND size_bytes = $5 AND file_key = $6 ORDER BY created_at DESC LIMIT 1`,
-      [req.projectId, req.user.id, body.agreement_type, name, body.size_bytes, body.file_key],
+      `UPDATE uploads SET title = $7, description = $8 WHERE id = (
+         SELECT id FROM uploads WHERE project_id = $1 AND created_by = $2 AND agreement_type = $3
+            AND file_name = $4 AND size_bytes = $5 AND file_key = $6 ORDER BY created_at DESC LIMIT 1) RETURNING *`,
+      [req.projectId, req.user.id, body.agreement_type, name, body.size_bytes, body.file_key,
+        other ? body.title : null, other ? body.description : null],
     );
     if (rows[0]) return res.json(uploadState(rows[0]));
   }
@@ -82,10 +97,11 @@ documentsRouter.post('/uploads', async (req, res) => {
   await fsp.mkdir(tmpDir(), { recursive: true });
   await fsp.writeFile(partPath(id), '');
   const { rows } = await query(
-    `INSERT INTO uploads (id, project_id, agreement_type, volume_no, file_name, size_bytes, created_by, part_bytes, file_key)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
-    [id, req.projectId, body.agreement_type, body.volume_no ?? null, name, body.size_bytes, req.user.id,
-      config.chunkBytes, body.file_key ?? null],
+    `INSERT INTO uploads (id, project_id, agreement_type, volume_no, file_name, size_bytes, created_by, part_bytes, file_key,
+                          title, description)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
+    [id, req.projectId, body.agreement_type, other ? null : body.volume_no ?? null, name, body.size_bytes, req.user.id,
+      config.chunkBytes, body.file_key ?? null, other ? body.title : null, other ? body.description : null],
   );
   res.status(201).json(uploadState(rows[0]));
 });
@@ -148,13 +164,13 @@ function sha256OfFile(filePath) {
   });
 }
 
-async function startsWithPdfHeader(filePath) {
+// What the file really is, by its first bytes ("%PDF-" within the first 1024 for a PDF).
+async function kindOfFile(filePath, name) {
   const handle = await fsp.open(filePath, 'r');
   try {
     const buf = Buffer.alloc(1024);
     const { bytesRead } = await handle.read(buf, 0, 1024, 0);
-    // A real PDF has "%PDF-" within its first 1024 bytes.
-    return buf.subarray(0, bytesRead).includes('%PDF-');
+    return kindByContent(name, buf.subarray(0, bytesRead));
   } finally {
     await handle.close();
   }
@@ -164,19 +180,21 @@ documentsRouter.post('/uploads/:uploadId/complete', async (req, res) => {
   const uploadId = parseUuid(req.params.uploadId);
   const volume = volumeSchema.parse(req.body ?? {}).volume_no; // may be typed while the file is being sent
   const upload = await getUpload(req.projectId, uploadId);
-  if (volume !== undefined) upload.volume_no = volume;
+  const other = upload.agreement_type === 'other';
+  if (volume !== undefined && !other) upload.volume_no = volume;
   if (upload.received_bytes !== upload.size_bytes) {
     throw badRequest(`File is incomplete: ${upload.received_bytes} of ${upload.size_bytes} bytes received`);
   }
   const tmpFile = partPath(uploadId);
-  if (!(await startsWithPdfHeader(tmpFile))) {
+  const kind = await kindOfFile(tmpFile, upload.file_name);
+  if (other ? !kind : kind !== 'pdf') {
     await discardUpload(uploadId);
-    throw badRequest('This file is not a PDF');
+    throw badRequest(other ? 'This file is damaged or not of the type its name says' : 'This file is not a PDF');
   }
   const sha256 = await sha256OfFile(tmpFile);
 
-  // Files are kept as storage/files/<project id>/<random id>.pdf, never under the user's file name.
-  const relPath = path.posix.join('files', String(req.projectId), `${crypto.randomUUID()}.pdf`);
+  // Files are kept as storage/files/<project id>/<random id>.<type>, never under the user's file name.
+  const relPath = path.posix.join('files', String(req.projectId), `${crypto.randomUUID()}.${kind}`);
   const finalPath = path.join(config.storageDir, relPath);
 
   const result = await transaction(async (client) => {
@@ -187,7 +205,7 @@ documentsRouter.post('/uploads/:uploadId/complete', async (req, res) => {
     );
     const agreementId = agreementRows[0].id;
     const { rows: same } = await client.query(
-      'SELECT id, file_name FROM documents WHERE agreement_id = $1 AND sha256 = $2',
+      'SELECT id, coalesce(title, file_name) AS file_name FROM documents WHERE agreement_id = $1 AND sha256 = $2',
       [agreementId, sha256],
     );
     if (same[0]) throw new HttpError(409, `This exact file is already uploaded as "${same[0].file_name}"`);
@@ -195,9 +213,10 @@ documentsRouter.post('/uploads/:uploadId/complete', async (req, res) => {
     await fsp.mkdir(path.dirname(finalPath), { recursive: true });
     await fsp.rename(tmpFile, finalPath);
     const { rows: docRows } = await client.query(
-      `INSERT INTO documents (agreement_id, volume_no, file_name, storage_path, size_bytes, sha256, uploaded_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, file_name, volume_no, size_bytes, status, created_at`,
-      [agreementId, upload.volume_no, upload.file_name, relPath, upload.size_bytes, sha256, req.user.id],
+      `INSERT INTO documents (agreement_id, volume_no, file_name, storage_path, size_bytes, sha256, uploaded_by, title, description)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id, file_name, title, description, volume_no, size_bytes, status, created_at`,
+      [agreementId, upload.volume_no, upload.file_name, relPath, upload.size_bytes, sha256, req.user.id,
+        upload.title, upload.description],
     );
     const document = docRows[0];
     // Hand the reading work to the Python worker through the job queue.
@@ -246,17 +265,21 @@ async function getDocument(projectId, documentId) {
   return rows[0];
 }
 
-// Opens the PDF in the browser. Only reachable after the project permission check.
+// Opens the PDF or picture in the browser; Word and Excel files are downloaded. Only reachable after the project permission check.
 documentsRouter.get('/documents/:documentId/file', async (req, res) => {
   const doc = await getDocument(req.projectId, parseId(req.params.documentId));
-  res.setHeader('Content-Type', 'application/pdf');
-  res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(doc.file_name)}`);
-  res.sendFile(path.join(config.storageDir, doc.storage_path));
+  const contentType = KINDS[path.extname(doc.storage_path).slice(1)] ?? KINDS.pdf;
+  sendStoredFile(res, { fileName: doc.file_name, storagePath: doc.storage_path, contentType });
 });
 
-// Corrects the volume number of a stored file.
+// Corrects the volume number of an agreement file, or the name and description of another document.
 documentsRouter.patch('/documents/:documentId', async (req, res) => {
   const doc = await getDocument(req.projectId, parseId(req.params.documentId));
+  if (doc.agreement_type === 'other') {
+    const body = z.object({ title, description }).parse(req.body);
+    await query('UPDATE documents SET title = $1, description = $2 WHERE id = $3', [body.title, body.description, doc.id]);
+    return res.json({ ok: true });
+  }
   const { volume_no: volume } = volumeSchema.parse(req.body);
   if (volume !== undefined) await query('UPDATE documents SET volume_no = $1 WHERE id = $2', [volume, doc.id]);
   res.json({ ok: true });

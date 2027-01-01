@@ -13,6 +13,7 @@ Live: https://corrospondense.geoapp.in (also https://correspondence.200-234-33-2
 - Phase 6 (speed, deadlines, questions, earlier letters): [docs/PHASE6.md](docs/PHASE6.md)
 - Phase 7 (letters from Gmail, sending by email): [docs/PHASE7.md](docs/PHASE7.md)
 - Phase 8 (instructions before drafting, asking and changing a letter with AI): [docs/PHASE8.md](docs/PHASE8.md)
+- Phase 9 (other documents with name and description, used in drafts and answers): [docs/PHASE9.md](docs/PHASE9.md)
 
 ## Folders
 

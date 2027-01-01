@@ -60,7 +60,7 @@ function Answer({ m, canUndo, onUndo }) {
       {m.sources.map((s, i) => (
         <div key={i} className={`quote ${s.quote_matches ? 'good' : 'bad'}`}>
           <Icon name={s.quote_matches ? 'check' : 'alert'} size={18} />
-          <span><strong>Clause {s.clause_no}{s.quote_matches ? '' : ': quote not found'}</strong><br />“{s.quote}”</span>
+          <span><strong>{s.document_title ? `${s.document_title}${s.page ? `, page ${s.page}` : ''}` : `Clause ${s.clause_no}`}{s.quote_matches ? '' : ': quote not found'}</strong><br />“{s.quote}”</span>
         </div>
       ))}
       {m.warnings.map((w) => <div key={w} className="quote bad"><Icon name="alert" size={18} /><span>{w}</span></div>)}

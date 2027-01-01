@@ -185,6 +185,8 @@ export function LetterPage() {
   const locked = letter.status === 'issued';
   const blanks = (form.body.match(/\[_+\]/g) || []).length;
   const stage = ['draft', 'approved', 'issued'].indexOf(letter.status);
+  const documents = letter.related.filter((r) => r.kind === 'document');
+  const earlier = letter.related.filter((r) => r.kind !== 'document');
   const busy = drafting || changing; // the AI's text would overwrite what is typed
   const off = locked || busy;
 
@@ -293,11 +295,24 @@ export function LetterPage() {
               {letter.incoming.body && <details><summary>Read it here</summary><div className="clause-text">{letter.incoming.body}</div></details>}
             </section>
           )}
-          {letter.related.length > 0 && (
+          {documents.length > 0 && (
+            <section className="card">
+              <h2>Other documents considered</h2>
+              <ul className="plain-list">
+                {documents.map((d) => (
+                  <li key={d.id}>
+                    <a href={pdfPageLink(projectId, d.id, d.pages[0])} target="_blank" rel="noreferrer">{d.label}</a>
+                    {d.pages.length > 0 && <div className="muted small">{d.pages.length === 1 ? 'Page' : 'Pages'} {d.pages.join(', ')}</div>}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+          {earlier.length > 0 && (
             <section className="card">
               <h2>Earlier letters considered</h2>
               <ul className="plain-list">
-                {letter.related.map((r) => (
+                {earlier.map((r) => (
                   <li key={`${r.kind}${r.id}`}>
                     <Link to={`/projects/${projectId}/${r.kind === 'ours' ? 'letters' : 'incoming'}/${r.id}`}>{r.subject || 'No subject'}</Link>
                     <div className="muted small">{r.label}</div>
@@ -308,16 +323,18 @@ export function LetterPage() {
           )}
           {letter.clauses.length > 0 && (
             <section className="card">
-              <h2>Clauses used</h2>
+              <h2>{letter.clauses.some((c) => c.document_title) ? 'Clauses and documents used' : 'Clauses used'}</h2>
               <ul className="plain-list">
                 {letter.clauses.map((c) => (
                   <li key={c.id}>
-                    <Link to={`/projects/${projectId}/clauses?agreement_type=${letter.agreement_type || 'client_contractor'}&clause_no=${encodeURIComponent(c.clause_no ?? '')}`}>Clause {c.clause_no ?? '?'}</Link>
+                    {c.document_title
+                      ? (c.document_id ? <a href={pdfPageLink(projectId, c.document_id)} target="_blank" rel="noreferrer">{c.document_title}</a> : <>{c.document_title} (deleted)</>)
+                      : <Link to={`/projects/${projectId}/clauses?agreement_type=${letter.agreement_type || 'client_contractor'}&clause_no=${encodeURIComponent(c.clause_no ?? '')}`}>Clause {c.clause_no ?? '?'}</Link>}
                     {c.page_from && c.document_id && <> · <a href={pdfPageLink(projectId, c.document_id, c.page_from)} target="_blank" rel="noreferrer">Page {c.page_from}</a></>}
                     {c.quoted_text && (
                       <div className={`quote ${c.quote_matches ? 'good' : 'bad'}`}>
                         <Icon name={c.quote_matches ? 'check' : 'alert'} size={18} />
-                        <span><strong>{c.quote_matches ? 'Quote matches' : 'Quote not found in the clause'}</strong><br />“{c.quoted_text}”</span>
+                        <span><strong>{c.quote_matches ? 'Quote matches' : c.document_title ? 'Quote not found in the document' : 'Quote not found in the clause'}</strong><br />“{c.quoted_text}”</span>
                       </div>
                     )}
                   </li>

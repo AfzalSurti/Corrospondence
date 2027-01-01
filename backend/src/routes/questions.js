@@ -24,7 +24,7 @@ questionsRouter.get('/questions', async (req, res) => {
 questionsRouter.post('/questions', async (req, res) => {
   const body = z.object({
     question: z.string().trim().min(3, 'Write a question').max(1000),
-    agreement_type: z.preprocess((v) => (v === '' ? null : v), z.enum(['client_ae', 'client_contractor']).nullable().optional()),
+    agreement_type: z.preprocess((v) => (v === '' ? null : v), z.enum(['client_ae', 'client_contractor', 'other']).nullable().optional()),
   }).parse(req.body);
   const id = await transaction(async (client) => {
     const { rows: busy } = await client.query(

@@ -256,7 +256,8 @@ export async function letterDetails(projectId, letterId) {
   const { rows: clauses } = latest
     ? await query(
       `SELECT lc.id, lc.clause_id, lc.clause_no, lc.quoted_text, lc.quote_matches, lc.problem,
-              c.page_from, c.page_to, c.document_id, c.source
+              lc.document_title, coalesce(c.page_from, lc.page_no) AS page_from, c.page_to,
+              coalesce(c.document_id, lc.document_id) AS document_id, c.source
        FROM letter_clauses lc LEFT JOIN clauses c ON c.id = lc.clause_id
        WHERE lc.letter_version_id = $1 ORDER BY lc.id`,
       [latest.id],
@@ -476,15 +477,17 @@ lettersRouter.post('/letters/:letterId/versions/:versionNo/restore', async (req,
       [letterId, versionNo, latest[0].n, req.user.id]);
     if (!added[0]) throw notFound('Version not found');
     await client.query(
-      `INSERT INTO letter_clauses (letter_version_id, clause_id, clause_no, quoted_text, quote_matches, problem)
-       SELECT $3, c.clause_id, c.clause_no, c.quoted_text, c.quote_matches, c.problem
+      `INSERT INTO letter_clauses (letter_version_id, clause_id, clause_no, quoted_text, quote_matches, problem,
+                                   document_id, document_title, page_no)
+       SELECT $3, c.clause_id, c.clause_no, c.quoted_text, c.quote_matches, c.problem, c.document_id, c.document_title, c.page_no
        FROM letter_clauses c JOIN letter_versions v ON v.id = c.letter_version_id WHERE v.letter_id = $1 AND v.version_no = $2 ORDER BY c.id`,
       [letterId, versionNo, added[0].id]);
-    // Wrong quotes that are in the text again are pointed out again (same words as in ai-worker/drafting.py).
+    // Wrong quotes that are in the text again are pointed out again (same words as in ai-worker/other_documents.py).
     const { rows: wrong } = await client.query(
-      'SELECT clause_no, quoted_text FROM letter_clauses WHERE letter_version_id = $1 AND quote_matches = false ORDER BY id', [added[0].id]);
+      'SELECT clause_no, document_title, page_no, quoted_text FROM letter_clauses WHERE letter_version_id = $1 AND quote_matches = false ORDER BY id', [added[0].id]);
     const warnings = new Set(rows[0].warnings.filter((w) => !undone[0]?.warnings.includes(w)));
-    for (const w of wrong) warnings.add(`Quote not found word for word in ${w.clause_no ? `Clause ${w.clause_no}` : 'an unknown clause'}: "${w.quoted_text.slice(0, 120)}"`);
+    const source = (w) => (w.document_title ? `${w.document_title}${w.page_no ? `, page ${w.page_no}` : ''}` : w.clause_no ? `Clause ${w.clause_no}` : 'an unknown clause');
+    for (const w of wrong) warnings.add(`Quote not found word for word in ${source(w)}: "${w.quoted_text.slice(0, 120)}"`);
     await client.query('UPDATE letters SET warnings = $1, updated_at = now() WHERE id = $2', [JSON.stringify([...warnings]), letterId]);
     await logActivity({ userId: req.user.id, projectId: req.projectId, action: 'letter_edited', details: { letter_id: letterId, restored_version: versionNo } }, client);
   });

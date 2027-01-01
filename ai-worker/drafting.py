@@ -2,7 +2,7 @@
 
 | Step | Done by | Result |
 | 1. Understand the email | AI       | issues, clause numbers, search words (JSON)           |
-| 2. Find clauses         | software | clauses in force; earlier letters on the same subject  |
+| 2. Find clauses         | software | clauses in force; earlier letters; other documents     |
 | 3. Write the body       | AI       | paragraphs, each listing the clauses it uses (JSON)    |
 | 4. Check                | software | quotes compared with stored text; time limits -> dates |
 | 5. Complete             | software | address, references, dates; missing items as [____]    |
@@ -26,6 +26,10 @@ from psycopg.types.json import Jsonb
 
 from ai import AiClient, AiError
 from finding import AGREEMENT_LABEL, find_clauses, find_earlier_letters, inside_tags
+from other_documents import (
+    CHOOSE, USE, chosen_documents, considered, document_block, documents_list, find_document_pages, not_considered,
+    project_documents, readable, source_label,
+)
 
 BLANK = "[____]"
 MAX_CLAUSE_CHARS = 3000
@@ -143,6 +147,7 @@ def attachments_block(rows: list[dict], limit: int = MAX_ATTACHMENT_CHARS) -> tu
 
 def check_paragraphs(paragraphs: list[dict], clauses_by_ref: dict[str, dict]) -> tuple[list[dict], list[dict], list[str]]:
     """Step 4. Returns (clean paragraphs, letter_clause rows, warnings)."""
+    # Keys C1, C2 ... are clauses; P1, P2 ... pages of other documents (see other_documents.py).
     known_numbers = {c["clause_no"] for c in clauses_by_ref.values()}
     rows: list[dict] = []
     warnings: list[str] = []
@@ -172,24 +177,45 @@ def check_paragraphs(paragraphs: list[dict], clauses_by_ref: dict[str, dict]) ->
                 "clause_no": clause["clause_no"] if clause else None,
                 "quoted_text": quote,
                 "quote_matches": ok,
-                "problem": None if ok else ("Quoted words not found in the clause text" if clause else "Unknown clause"),
+                "problem": None if ok else ("Quoted words not found in the text" if clause else "Unknown clause"),
+                **_document_of(clause),
             })
+            if clause and ref not in used_refs:
+                used_refs.append(ref)
             if not ok:
-                label = f"Clause {clause['clause_no']}" if clause else "an unknown clause"
-                warnings.append(f'Quote not found word for word in {label}: "{quote[:120]}"')
+                warnings.append(f'Quote not found word for word in {source_label(clause)}: "{quote[:120]}"')
+        # "Clause 5.2 of the guideline" is fine when that page really has a 5.2.
+        in_documents = " ".join(clauses_by_ref[r]["text"] for r in used_refs if clauses_by_ref[r].get("document_title"))
         for number in clause_numbers_in(text):
-            if number not in known_numbers:
+            if number not in known_numbers and not re.search(rf"(?<![\d.]){re.escape(number)}(?!\.?\d)", in_documents):
                 warnings.append(f"Clause {number} is mentioned but was not among the clauses found in the agreement. Check it.")
         clean.append({"text": text, "refs": refs})
 
     for ref in used_refs:
         clause = clauses_by_ref[ref]
-        if not any(r["clause_id"] == clause["clause_id"] for r in rows):
-            rows.append({"clause_id": clause["clause_id"], "clause_no": clause["clause_no"],
-                         "quoted_text": None, "quote_matches": None, "problem": None})
+        source = {"clause_id": clause["clause_id"], "clause_no": clause["clause_no"], **_document_of(clause)}
+        if not any(all(r[k] == v for k, v in source.items()) for r in rows):
+            rows.append({**source, "quoted_text": None, "quote_matches": None, "problem": None})
         if clause.get("pending"):
             warnings.append(f"Clause {clause['clause_no']} has suggested changes that nobody has confirmed yet.")
     return clean, rows, list(dict.fromkeys(warnings))
+
+
+def _document_of(source: dict | None) -> dict:
+    other = source if source and source.get("document_title") else {}
+    return {"document_id": other.get("document_id"), "document_title": other.get("document_title"), "page_no": other.get("page")}
+
+
+def save_clause_rows(conn, version_id: int, rows: list[dict]) -> None:
+    """What a version of a letter is based on: clauses, and pages of other documents."""
+    for row in rows:
+        # The document may have been deleted while the AI was writing.
+        conn.execute(
+            """INSERT INTO letter_clauses (letter_version_id, clause_id, clause_no, quoted_text, quote_matches, problem,
+                                           document_id, document_title, page_no)
+               VALUES (%s, %s, %s, %s, %s, %s, (SELECT id FROM documents WHERE id = %s), %s, %s)""",
+            (version_id, row["clause_id"], row["clause_no"], row["quoted_text"], row["quote_matches"], row["problem"],
+             row["document_id"], row["document_title"], row["page_no"]))
 
 
 NUMBER_WORDS = {
@@ -334,17 +360,21 @@ class Drafter:
 
         agreement_type = letter["agreement_type"] or "client_contractor"
         agreements = conn.execute(
-            "SELECT id, type FROM agreements WHERE project_id = %s ORDER BY (type = %s) DESC, id",
+            "SELECT id, type FROM agreements WHERE project_id = %s AND type <> 'other' ORDER BY (type = %s) DESC, id",
             (letter["project_id"], agreement_type),
         ).fetchall()
 
         incoming_block = incoming_text(incoming, attachments_text, letter)
         user_id = payload.get("user_id")
+        all_documents = project_documents(conn, letter["project_id"])
+        documents = readable(all_documents)
+        unread += not_considered(all_documents)
 
         # Step 1: understand.
         self.progress(10, "Reading the incoming letter")
         understanding = self.ai.chat_json(
-            UNDERSTAND_SYSTEM, f"<incoming_letter>\n{incoming_block}\n</incoming_letter>",
+            UNDERSTAND_SYSTEM + (CHOOSE if documents else ""),
+            f"<incoming_letter>\n{incoming_block}\n</incoming_letter>{documents_list(documents)}",
             job=job, user_id=user_id, max_tokens=1200,
         )
         if incoming:
@@ -361,17 +391,22 @@ class Drafter:
         clauses = find_clauses(conn, agreements, list(dict.fromkeys(numbers)), list(dict.fromkeys(terms)))
         topic = " ".join([str((incoming or {}).get("subject") or letter["subject"] or ""), *terms])
         earlier = {f"L{i}": row for i, row in enumerate(find_earlier_letters(conn, letter, incoming, topic), 1)}
+        instructions = str(letter["instructions"] or "")
+        chosen = chosen_documents(understanding, documents, f"{instructions}\n{(incoming or {}).get('subject') or ''}")
+        pages = find_document_pages(conn, documents, chosen, f"{topic} {instructions}")
+        pages_by_ref = {f"P{i}": p for i, p in enumerate(pages, 1)}
 
         # Step 3: write.
         self.progress(55, f"Writing the letter using {len(clauses)} clauses")
         clauses_by_ref = {f"C{i + 1}": c for i, c in enumerate(clauses)}
         written = self.ai.chat_json(
-            WRITE_SYSTEM,
+            WRITE_SYSTEM + (USE if pages else ""),
             f"<project>{project.get('name') or ''} — {project.get('name_of_work') or ''}</project>\n"
             f"<our_role>Authority's Engineer, replying to {PARTY_LABEL.get(letter['to_party'] or 'other', 'the sender')}</our_role>\n"
             f"<summary>{understanding.get('summary') or ''}</summary>\n"
             f"<instructions>{letter['instructions'] or 'Reply to each point raised, with reference to the contract.'}</instructions>\n"
             f"<clauses>\n{clause_block(clauses_by_ref)}\n</clauses>\n"
+            f"{document_block(pages_by_ref)}"
             f"<earlier_letters>\n{earlier_block(earlier)}\n</earlier_letters>\n"
             f"<incoming_letter>\n{incoming_block}\n</incoming_letter>",
             job=job, user_id=user_id, max_tokens=4000,
@@ -379,7 +414,7 @@ class Drafter:
 
         # Step 4: check.
         self.progress(80, "Checking quotes and clause numbers")
-        paragraphs, clause_rows, warnings = check_paragraphs(written.get("paragraphs") or [], clauses_by_ref)
+        paragraphs, clause_rows, warnings = check_paragraphs(written.get("paragraphs") or [], {**clauses_by_ref, **pages_by_ref})
         warnings = unread + warnings
         if not paragraphs:
             raise AiError("The AI returned an empty letter")
@@ -401,7 +436,7 @@ class Drafter:
         self.progress(90, "Completing the letter")
         body = "\n\n".join(p["text"] for p in paragraphs)
         self._save(letter, project, parties, incoming, agreement_type, written, understanding, body, clause_rows, warnings, user_id,
-                   earlier, cited, deadlines)
+                   earlier, cited, deadlines, considered(pages_by_ref))
         return f"Draft ready: {len(paragraphs)} paragraphs, {len(clauses)} clauses checked, {len(warnings)} points to check"
 
     # ----- steps -----
@@ -426,7 +461,7 @@ class Drafter:
         return notes
 
     def _save(self, letter, project, parties, incoming, agreement_type, written, understanding, body,
-              clause_rows, warnings, user_id, earlier, cited, deadlines) -> None:
+              clause_rows, warnings, user_id, earlier, cited, deadlines, documents) -> None:
         conn = self.conn
         to_party = parties.get(letter["to_party"] or "") or {}
         ae_firm = parties.get("ae_firm") or {}
@@ -442,12 +477,7 @@ class Drafter:
                    VALUES (%s, %s, %s, %s, true) RETURNING id""",
                 (letter["id"], version_no, body, user_id),
             ).fetchone()
-            for row in clause_rows:
-                conn.execute(
-                    """INSERT INTO letter_clauses (letter_version_id, clause_id, clause_no, quoted_text, quote_matches, problem)
-                       VALUES (%s, %s, %s, %s, %s, %s)""",
-                    (version["id"], row["clause_id"], row["clause_no"], row["quoted_text"], row["quote_matches"], row["problem"]),
-                )
+            save_clause_rows(conn, version["id"], clause_rows)
             conn.execute(
                 """UPDATE letters SET subject = %s,
                           to_name = coalesce(to_name, %s), to_address = coalesce(to_address, %s),
@@ -459,7 +489,7 @@ class Drafter:
                 (subject, to_party.get("name"), to_party.get("addresses"),
                  _attention(to_party), ae_firm.get("contact_person"), ae_firm.get("designation"),
                  agreement_type, Jsonb(warnings),
-                 Jsonb([{"kind": r["kind"], "id": r["id"], "label": letter_label(r), "subject": r["subject"]} for r in earlier.values()]),
+                 Jsonb([{"kind": r["kind"], "id": r["id"], "label": letter_label(r), "subject": r["subject"]} for r in earlier.values()] + documents),
                  letter["id"]),
             )
             has_refs = conn.execute("SELECT 1 FROM letter_references WHERE letter_id = %s", (letter["id"],)).fetchone()
